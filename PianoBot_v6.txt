@@ -1,0 +1,4172 @@
+--[=[
+	PianoBot v6: Virtual Piano auto-player (single file)
+	Upgraded from PianoBot v5. The 4-tier scraper and the Heartbeat engine are kept.
+
+	PART 1  3D black & white piano theme. The invisible button text of v5 is
+	        fixed at the root: a UIGradient on a TextButton also tints its text
+	        (white text on a white-to-colour gradient disappears). Every button
+	        is now a key made of a gradient "Face" frame plus a separate
+	        TextLabel on top of it (ZIndex 2, TextTransparency 0).
+	PART 2  Song browser with cards: cover art, title, author, difficulty badge,
+	        BPM and a LOAD key. Search, LEVEL filter, SORT, SHOW MORE and a
+	        RANDOM (dice) key that loads a random song into the sheet box.
+	PART 3  [ HUMAN MODE ] toggle. OFF = the exact v5 timing. ON = a virtuoso
+	        layer inside Engine:compile: groove, legato / staccato, fatigue and
+	        breath, grace-note rolls, rare stumbles, bass notes that ring over.
+	PART 4  Kept from v5: ETA timer that follows the speed slider, auto speed
+	        0.9x above 400 BPM, hotkeys F1 / F2 / F3, AUTO BPM.
+	PART 5  SAVE / LOAD LAST history. Closing the GUI releases every Heartbeat
+	        connection, tween, loop, request callback and UI event.
+	PART 6  Senior-dev review of v5. Fixed in v6:
+	        - 196 of Lua's 200 local-variable slots were used. Sections now live
+	          in do-blocks and tables, so the script can still grow.
+	        - Every song card added 4 never-released connections (a leak on each
+	          search). Cards now use their own connection bag, cleared per render.
+	        - Running the script twice left the old engine and loops alive. A
+	          single-instance guard now shuts the previous copy down first.
+	        - A focused TextBox received the simulated key presses (the sheet
+	          text got typed into). Focus is released before every PLAY.
+	        - PAUSE dropped notes that were queued but not yet pressed; RESUME
+	          now replays them. New: click the progress bar to seek.
+	        - The dispatcher allocated a new table every frame; it now compacts
+	          the queue in place and scales its call budget with the frame time.
+	        - Three InputChanged listeners are merged into one router, and the
+	          1 second timer thread is replaced by engine ticks.
+	        - Auto speed is undone when the next song is not fast, and it never
+	          raises a speed the user had set lower than 0.9x.
+	        - Rubato counted chords instead of intervals, so a steady song was
+	          played about 0.4% too fast and drifted a little more with every
+	          chord. Density is now measured in intervals and the song length
+	          is pinned, so the ETA timer is accurate.
+	        - Cover art: the site serves .webp, which Roblox cannot display, so
+	          covers are converted to small JPEGs, cached on disk, loaded lazily
+	          (only cards on screen) and at most 3 at a time.
+
+	SHEET FORMAT
+	  a-z, 0-9        one note            [abc]  chord        {abc}  quick run
+	  space           one step            |  or  -   one rest step
+	  T or !@$%^*(    sharp (Shift + key)
+	  [bpm=240]       change tempo mid-song (BPM = steps per minute)
+	  // or #         comment until end of the line
+	  Sheets without spaces ("compact") give every token one full step.
+]=]
+
+local function main()
+	local Players = game:GetService("Players")
+	local UserInputService = game:GetService("UserInputService")
+	local RunService = game:GetService("RunService")
+	local TweenService = game:GetService("TweenService")
+	local HttpService = game:GetService("HttpService")
+
+	-- Single-instance guard: starting the script again shuts the old copy down
+	-- first (v5 only destroyed the old GUI; its engine and loops kept running).
+	local env = _G
+	pcall(function()
+		if getgenv then env = getgenv() end
+	end)
+	if type(env.PianoBotShutdown) == "function" then
+		pcall(env.PianoBotShutdown)
+		env.PianoBotShutdown = nil
+	end
+
+	local alive = true -- set to false on close, every loop checks it
+
+	-- Palette: 3D black & white piano
+	local BG = Color3.fromRGB(15, 15, 15)        -- glossy black window
+	local PANEL = Color3.fromRGB(28, 28, 30)     -- inset fields
+	local CARD = Color3.fromRGB(24, 24, 26)      -- song cards
+	local WHITE = Color3.fromRGB(255, 255, 255)  -- text on dark surfaces
+	local INK = Color3.fromRGB(16, 16, 18)       -- text on white keys
+	local MUTED = Color3.fromRGB(170, 172, 180)  -- secondary text
+	local SILVER = Color3.fromRGB(205, 208, 214)
+	local GREEN = Color3.fromRGB(74, 222, 128)
+	local RED = Color3.fromRGB(248, 113, 113)
+	local AMBER = Color3.fromRGB(251, 191, 36)
+	----------------------------------------------------------------
+	-- 1. KEY HELPERS
+	----------------------------------------------------------------
+	local SHIFTED = { ["!"] = "1", ["@"] = "2", ["$"] = "4", ["%"] = "5", ["^"] = "6", ["*"] = "8", ["("] = "9" }
+
+	local function isNote(ch)
+		return ch:match("^%w$") ~= nil or SHIFTED[ch] ~= nil
+	end
+
+	-- Physical key: "T" -> "t", "!" -> "1" (used for overlap tracking)
+	local function baseKey(key)
+		return SHIFTED[key] or key:lower()
+	end
+
+	local function needsShift(key)
+		return SHIFTED[key] ~= nil or key:match("^%u$") ~= nil
+	end
+
+	-- Virtual Piano keyboard, lowest to highest pitch ("t" = middle C)
+	local LOW_TO_HIGH = "1234567890qwertyuiopasdfghjklzxcvbnm"
+	local pitchIndex = {}
+	for i = 1, #LOW_TO_HIGH do
+		pitchIndex[LOW_TO_HIGH:sub(i, i)] = i
+	end
+	local function pitchOf(key)
+		return pitchIndex[baseKey(key)] or 18
+	end
+	-- Notes below middle C belong to the left hand, the rest to the right
+	local HAND_SPLIT = pitchIndex["t"]
+
+	local Backend
+	do
+		----------------------------------------------------------------
+		-- 2. INPUT BACKEND (VirtualInputManager)
+		-- press/release return how many SendKeyEvent calls were used,
+		-- so the engine can budget calls per frame.
+		----------------------------------------------------------------
+		Backend = { available = false, vim = nil }
+
+		do
+			local ok, result = pcall(function()
+				local svc = game:GetService("VirtualInputManager")
+				local _ = svc.Name -- touching a property verifies access
+				return svc
+			end)
+			if ok and result then
+				Backend.vim = result
+				Backend.available = true
+			else
+				warn("[PianoBot] VirtualInputManager not available: " .. tostring(result))
+			end
+		end
+
+		local DIGITS = {
+			["1"] = "One", ["2"] = "Two", ["3"] = "Three", ["4"] = "Four", ["5"] = "Five",
+			["6"] = "Six", ["7"] = "Seven", ["8"] = "Eight", ["9"] = "Nine", ["0"] = "Zero",
+		}
+		local keyCodeCache = {}
+
+		local function keyCodeFor(base)
+			if keyCodeCache[base] then return keyCodeCache[base] end
+			local ok, code = pcall(function()
+				return Enum.KeyCode[DIGITS[base] or base:upper()]
+			end)
+			if ok and code then
+				keyCodeCache[base] = code
+				return code
+			end
+			return nil
+		end
+
+		local sendWarned = false
+		local function send(isDown, key)
+			if not Backend.available then return 0 end
+			local code = keyCodeFor(baseKey(key))
+			if not code then return 0 end
+			local shift = isDown and needsShift(key)
+			local calls = 0
+			local ok, err = pcall(function()
+				-- Shift is held only for the instant of the key-down, so it
+				-- never leaks onto other notes of the same chord.
+				if shift then
+					Backend.vim:SendKeyEvent(true, Enum.KeyCode.LeftShift, false, game)
+					calls += 1
+				end
+				Backend.vim:SendKeyEvent(isDown, code, false, game)
+				calls += 1
+				if shift then
+					Backend.vim:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game)
+					calls += 1
+				end
+			end)
+			if not ok and not sendWarned then
+				sendWarned = true
+				warn("[PianoBot] SendKeyEvent failed: " .. tostring(err))
+			end
+			return math.max(calls, 1)
+		end
+
+		function Backend.press(key) return send(true, key) end
+		function Backend.release(key) return send(false, key) end
+
+		-- Safety net: make sure Shift is never left stuck down
+		function Backend.reset()
+			if not Backend.available then return end
+			pcall(function()
+				Backend.vim:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game)
+			end)
+		end
+	end
+
+	local function formatTime(seconds)
+		seconds = math.max(0, math.floor(seconds + 0.5))
+		return ("%d:%02d"):format(math.floor(seconds / 60), seconds % 60)
+	end
+
+	-- Text colour that stays readable on any background (difficulty badges)
+	local function readableOn(color)
+		local lum = 0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B
+		return lum > 0.55 and INK or WHITE
+	end
+
+	local analyzeSheet, Parser, calculateOptimalBPM
+	do
+		----------------------------------------------------------------
+		-- 4. SHEET SCANNING, PARSER AND BPM ANALYZER
+		----------------------------------------------------------------
+		-- Removes "// ..." and "# ..." comments, joins lines with a space
+		local function stripComments(text)
+			local lines = {}
+			for line in (text .. "\n"):gmatch("(.-)\r?\n") do
+				local cut = #line + 1
+				local a = line:find("//", 1, true)
+				if a and a < cut then cut = a end
+				local b = line:find("#", 1, true)
+				if b and b < cut then cut = b end
+				local kept = line:sub(1, cut - 1)
+				if kept:find("%S") then
+					lines[#lines + 1] = kept
+				end
+			end
+			return table.concat(lines, " ")
+		end
+
+		local function countNotes(s)
+			local k = 0
+			for c in s:gmatch(".") do
+				if isNote(c) then k += 1 end
+			end
+			return k
+		end
+
+		-- Counts the structure of an already comment-free sheet.
+		-- st.compact = true when the sheet has (almost) no spaces: every token
+		-- (note, [chord], {run}) is then one full step.
+		local function scanStripped(text)
+			local st = {
+				singles = 0, chords = 0, runs = 0, runNotes = 0,
+				rests = 0, groups = 0, spaces = 0, compact = false,
+			}
+			local inGroup = false -- inside a space-separated group of tokens
+
+			local function startToken()
+				if not inGroup then
+					inGroup = true
+					st.groups += 1
+				end
+			end
+
+			local i, n = 1, #text
+			while i <= n do
+				local ch = text:sub(i, i)
+				if ch == "[" then
+					local close = text:find("]", i + 1, true)
+					if close then
+						local k = countNotes(text:sub(i + 1, close - 1))
+						if k > 1 then
+							startToken()
+							st.chords += 1
+						elseif k == 1 then
+							startToken()
+							st.singles += 1
+						end
+						i = close + 1
+					else
+						i += 1
+					end
+				elseif ch == "{" then
+					local close = text:find("}", i + 1, true)
+					if close then
+						local k = countNotes(text:sub(i + 1, close - 1))
+						if k > 0 then
+							startToken()
+							st.runs += 1
+							st.runNotes += k
+						end
+						i = close + 1
+					else
+						i += 1
+					end
+				elseif ch == "|" or ch == "-" then
+					st.rests += 1
+					inGroup = false
+					i += 1
+				elseif ch:match("%s") then
+					st.spaces += 1
+					inGroup = false
+					i += 1
+				elseif isNote(ch) then
+					startToken()
+					st.singles += 1
+					i += 1
+				else
+					i += 1
+				end
+			end
+
+			local tokens = st.singles + st.chords + st.runs
+			if tokens > 8 and st.spaces < tokens * 0.1 then
+				st.compact = true
+				st.groups = tokens -- every token is its own step
+			end
+			return st
+		end
+
+		function analyzeSheet(text)
+			return scanStripped(stripComments(tostring(text or "")))
+		end
+
+		Parser = {}
+
+		-- Returns: events, totalSeconds, ignoredCount, isCompact
+		function Parser.parse(sheet, bpm)
+			sheet = stripComments(tostring(sheet or ""))
+			local step = 60 / bpm
+			local compact = scanStripped(sheet).compact
+			-- Spaced sheets: adjacent notes are 1/4 step apart. Compact sheets
+			-- have no spaces, so every token gets one full step.
+			local quickFrac = compact and 1 or 0.25
+			local slots, t, ignored = {}, 0, 0
+			local lastWasNote, lastQuick = false, 0
+
+			local function place(keys)
+				if #keys == 0 then return end
+				slots[#slots + 1] = { time = t, keys = keys, step = step }
+				lastQuick = step * quickFrac
+				t += lastQuick
+				lastWasNote = true
+			end
+
+			-- A space or "|" after a note turns the short gap into a full step
+			local function settle()
+				if lastWasNote then
+					t = t - lastQuick + step
+					lastWasNote = false
+				end
+			end
+
+			local i, n = 1, #sheet
+			while i <= n do
+				local ch = sheet:sub(i, i)
+				if ch == "[" then
+					local s, e, num = sheet:find("^%[%s*[bB][pP][mM]%s*=%s*(%d+%.?%d*)%s*%]", i)
+					if s then
+						-- Inline tempo change
+						local v = tonumber(num)
+						if v and v > 0 and v <= 3000 then
+							step = 60 / v
+						else
+							ignored += 1
+						end
+						i = e + 1
+					else
+						local close = sheet:find("]", i + 1, true)
+						if close then
+							local inner = sheet:sub(i + 1, close - 1)
+							if inner:find("^%s*[bB][pP][mM]%s*=") then
+								ignored += 1 -- malformed tempo tag: skip it whole
+							else
+								local keys, seen = {}, {}
+								for c in inner:gmatch(".") do
+									if isNote(c) then
+										local b = baseKey(c)
+										if not seen[b] then -- one finger per physical key
+											seen[b] = true
+											keys[#keys + 1] = c
+										end
+									elseif c ~= "[" and not c:match("%s") then
+										ignored += 1
+									end
+								end
+								place(keys)
+							end
+							i = close + 1
+						else
+							ignored += 1 -- unclosed "[": skip just the bracket
+							i += 1
+						end
+					end
+				elseif ch == "{" then
+					-- Quick run: the notes are played one after another, fast
+					local close = sheet:find("}", i + 1, true)
+					if close then
+						local keys = {}
+						for c in sheet:sub(i + 1, close - 1):gmatch(".") do
+							if isNote(c) then
+								keys[#keys + 1] = c
+							elseif not c:match("%s") then
+								ignored += 1
+							end
+						end
+						if #keys > 0 then
+							local runStep = math.min(step * quickFrac, step / #keys)
+							for _, k in ipairs(keys) do
+								slots[#slots + 1] = { time = t, keys = { k }, step = step }
+								lastQuick = runStep
+								t += runStep
+							end
+							lastWasNote = true
+						end
+						i = close + 1
+					else
+						ignored += 1
+						i += 1
+					end
+				elseif ch == "}" or ch == "]" then
+					ignored += 1
+					i += 1
+				elseif ch == "|" or ch == "-" then
+					settle()
+					t += step -- one rest step ("-" is a rest token on this site)
+					i += 1
+				elseif ch:match("%s") then
+					settle() -- repeated spaces collapse into one step
+					i += 1
+				elseif isNote(ch) then
+					place({ ch })
+					i += 1
+				else
+					ignored += 1
+					i += 1
+				end
+			end
+
+			local events = {}
+			for s, slot in ipairs(slots) do
+				local maxHold = slot.step * 0.8
+				local dur = maxHold
+				local nxt = slots[s + 1]
+				if nxt then
+					dur = math.max(0.03, math.min(maxHold, (nxt.time - slot.time) * 0.9))
+				end
+				for _, key in ipairs(slot.keys) do
+					events[#events + 1] = { key = key, time = slot.time, duration = dur, step = slot.step }
+				end
+			end
+			return events, t, ignored, compact
+		end
+
+		-- Returns: stepsPerMinute (or nil if the sheet has no notes), details.
+		-- This is a HEURISTIC estimate, not audio analysis.
+		function calculateOptimalBPM(sheetText)
+			local st = analyzeSheet(sheetText)
+			local events = st.singles + st.chords + st.runNotes
+			if events == 0 then return nil end
+
+			local groups = math.max(st.groups, 1)
+			-- Share of chords among single events: chords = busy, powerful passages
+			local chordRatio = st.chords / math.max(st.singles + st.chords, 1)
+			-- Rests per group: many rests = sparse, slow, breathing music
+			local restRatio = st.rests / groups
+			-- Notes per space-separated group: > 1 means packed runs
+			local packing = events / groups
+			-- Longer sheets are usually the faster, denser arrangements
+			local lengthBias = math.clamp(math.log(events, 10) / 3.5, 0, 1)
+
+			-- Density score 0..1 (weights sum to 1)
+			local score = 0.45 * chordRatio
+				+ 0.30 * (1 - math.clamp(restRatio * 4, 0, 1))
+				+ 0.15 * math.clamp((packing - 1) / 2, 0, 1)
+				+ 0.10 * lengthBias
+
+			-- Map density to 120 (slow, sparse) ... 500 (fast, dense) steps/min
+			local spm = 120 + score * (500 - 120)
+			-- Sanity cap: never suggest more than ~16 notes per second
+			spm = math.min(spm, 16 * 60 / math.max(packing, 1))
+			spm = math.clamp(math.floor(spm / 5 + 0.5) * 5, 100, 600)
+
+			return spm, {
+				events = events, chords = st.chords, singles = st.singles,
+				chordRatio = chordRatio, restRatio = restRatio, packing = packing, score = score,
+			}
+		end
+	end
+
+	----------------------------------------------------------------
+	-- 5. ENGINE (Heartbeat timing, throttle queue, humanization)
+	-- compile(): events -> humanized press/release timeline
+	--   Human Mode OFF: the v5 humanizer only (rubato, hand bias, jitter, strum)
+	--   Human Mode ON : the same, plus the "virtuoso" layer (see compile)
+	-- start():   a Heartbeat loop moves due actions into a queue and
+	--            sends them with a per-frame budget of SendKeyEvent calls
+	-- The Heartbeat connection is created by _connect() and removed by
+	-- _disconnect(); pause(), stop() and destroy() all disconnect it.
+	----------------------------------------------------------------
+	local Engine
+	do
+		-- Gaussian noise via the Box-Muller transform.
+		-- If u1, u2 are uniform in (0,1], then
+		--     z = sqrt(-2 ln u1) * cos(2 pi u2)
+		-- is standard normal (mean 0, sigma 1). Multiplying by sigma gives
+		-- the bell curve real timing errors follow: most notes land close to
+		-- the beat, a few land further away, instead of the flat "any error
+		-- is equally likely" look of uniform random numbers.
+		local function gaussian(rng, sigma)
+			if sigma <= 0 then return 0 end
+			local u1 = math.max(rng:NextNumber(), 1e-9) -- avoid ln(0)
+			local u2 = rng:NextNumber()
+			return math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2) * sigma
+		end
+
+		-- tanh squashes any number into (-1, 1): used to keep rubato gentle
+		local function tanh(x)
+			local e = math.exp(2 * math.clamp(x, -10, 10))
+			return (e - 1) / (e + 1)
+		end
+
+		local function reverse(list)
+			for a = 1, math.floor(#list / 2) do
+				list[a], list[#list - a + 1] = list[#list - a + 1], list[a]
+			end
+		end
+
+		-- Chord style (ms between fingers): block / quick roll / slow arpeggio
+		local function pickStrumStyle(rng)
+			local r = rng:NextNumber()
+			if r < 0.35 then return 0, 1.5 end -- all at once
+			if r < 0.75 then return 3, 7 end   -- quick hand roll
+			return 9, 20                       -- rolled arpeggio
+		end
+
+		-- v6: pitch helpers for the virtuoso layer ---------------------
+		local WHITE_SEMITONES = { 0, 2, 4, 5, 7, 9, 11 } -- C D E F G A B
+		local UNSHIFT = {}                               -- "1" -> "!"
+		for sym, digit in pairs(SHIFTED) do UNSHIFT[digit] = sym end
+
+		-- MIDI-like number of a key: "t" = C4 = 60, "T" = C#4 = 61
+		local function midiOf(key)
+			local idx = pitchIndex[baseKey(key)]
+			if not idx then return nil end
+			local octave = math.floor((idx - 1) / 7)
+			local semitone = WHITE_SEMITONES[(idx - 1) % 7 + 1]
+			return 36 + octave * 12 + semitone + (needsShift(key) and 1 or 0)
+		end
+
+		-- Key at keyboard position idx (1..36); sharp selects the Shift variant
+		local function keyAt(idx, sharp)
+			if idx < 1 or idx > #LOW_TO_HIGH then return nil end
+			local ch = LOW_TO_HIGH:sub(idx, idx)
+			if not sharp then return ch end
+			if ch:match("%d") then return UNSHIFT[ch] end -- 3, 7 and 0 have no sharp
+			return ch:upper()
+		end
+
+		-- A "micro-roll": the two lowest tones of a MAJOR chord, one octave
+		-- down, played just before the chord. Returns nil when the chord is
+		-- not major (no root + major third + fifth) or the keys do not fit.
+		local function graceRoll(notes)
+			local info, present, pcs = {}, {}, {}
+			for _, note in ipairs(notes) do
+				local m = midiOf(note.key)
+				if m then
+					info[#info + 1] = {
+						midi = m, idx = pitchIndex[baseKey(note.key)], sharp = needsShift(note.key),
+					}
+					present[baseKey(note.key)] = true
+					pcs[m % 12] = true
+				end
+			end
+			if #info < 3 then return nil end
+			local major = false
+			for root in pairs(pcs) do
+				if pcs[(root + 4) % 12] and pcs[(root + 7) % 12] then
+					major = true
+					break
+				end
+			end
+			if not major then return nil end
+			table.sort(info, function(a, b) return a.midi < b.midi end)
+			local roll = {}
+			for q = 1, 2 do
+				local lower = keyAt(info[q].idx - 7, info[q].sharp)
+				if not lower or present[baseKey(lower)] then return nil end
+				roll[q] = lower
+			end
+			if baseKey(roll[1]) == baseKey(roll[2]) then return nil end
+			return roll
+		end
+
+		-- Human Mode tuning. Everything is small on purpose: "slightly".
+		local DEFAULT_HUMAN = {
+			grooveMs = 3.0,          -- push / pull amplitude per beat index
+			swingMs = 3.5,           -- extra lay-back of off-beat notes
+			legato = 1.10,           -- hold multiplier on strong beats
+			staccato = 0.72,         -- hold multiplier on weak beats
+			fatigueMaxMs = 10,       -- ceiling of the slow drift
+			fatiguePerChordMs = 0.035,
+			longRestSec = 0.8,       -- a rest this long (or 4 steps) resets fatigue
+			breathMinMs = 5, breathMaxMs = 10, hugeChord = 4,
+			graceChance = 0.10, graceMinGap = 0.09,
+			errorOneIn = 500, stumbleMs = 30,
+			pedalMinMs = 20, pedalMaxMs = 60,
+		}
+		local GROOVE_PATTERN = { -1.0, 0.7, -0.4, 1.0 } -- beat 1 pushes, beat 2 pulls, ...
+
+		Engine = {}
+		Engine.__index = Engine
+
+		function Engine.new(backend, cfg)
+			local self = setmetatable({}, Engine)
+			self.backend = backend
+			self.cfg = {
+				jitterMs = 12,         -- timing error limit (sigma = half of it)
+				durVariance = 0.15,    -- hold time varies +/- 15%
+				minDur = 0.04,
+				rubato = 0.03,         -- tempo breathing, +/- 3%
+				gapMinMs = 10,         -- forced gap between release and re-press
+				gapMaxMs = 15,
+				maxCallsPerFrame = 12, -- throttle: tune if inputs still drop
+				hands = {
+					left = { sigmaMul = 1.3, biasMs = 2.5 },    -- looser, a bit late
+					right = { sigmaMul = 0.85, biasMs = -1.0 }, -- tighter, a bit early
+				},
+			}
+			for k, v in pairs(cfg or {}) do
+				if k ~= "human" then self.cfg[k] = v end
+			end
+			local human = {}
+			for k, v in pairs(DEFAULT_HUMAN) do human[k] = v end
+			for k, v in pairs((cfg and cfg.human) or {}) do human[k] = v end
+			self.cfg.human = human
+			-- THE FLAG: false = absolute v5 precision, true = virtuoso layer
+			self.humanMode = self.cfg.humanMode == true
+			self.stats = { notes = 0, graces = 0, stumbles = 0, breaths = 0 }
+			self.rng = Random.new()
+			self.actions, self.total = {}, 0
+			self.speed = 1
+			self.state = "idle" -- idle | playing | paused
+			self.songTime = 0     -- position in the song (song seconds at 1.0x)
+			self.realElapsed = 0  -- real seconds spent playing (for the timer)
+			self.cursor = 1
+			self.queue = {}
+			self.held = {}
+			self.status = {}
+			self.lastRelease = {}
+			self.lastClock = os.clock()
+			self.conn = nil
+			self.onFinished = nil
+			self.onTick = nil -- called every frame with progress 0..1
+			self.onKey = nil  -- called with (key, isDown): drives the live keyboard
+			return self
+		end
+
+		function Engine:setSpeed(x)
+			self.speed = math.clamp(x, 0.5, 2)
+		end
+
+		-- Sets the Human Mode flag (compile() reads it, so it applies on the next PLAY)
+		function Engine:setHumanMode(on)
+			self.humanMode = on == true
+		end
+
+		function Engine:progress()
+			if self.total <= 0 then return 0 end
+			return math.clamp(self.songTime / self.total, 0, 1)
+		end
+
+		function Engine:compile(events)
+			local cfg, rng = self.cfg, self.rng
+			local human, H = self.humanMode, self.cfg.human
+			local stats = { notes = 0, graces = 0, stumbles = 0, breaths = 0 }
+			self.stats = stats
+
+			-- Step 1: sort and group simultaneous notes into chords
+			local list = {}
+			for idx, e in ipairs(events) do
+				list[idx] = {
+					key = e.key, time = e.time, duration = e.duration, step = e.step or 0.25, idx = idx,
+				}
+			end
+			table.sort(list, function(a, b)
+				if a.time ~= b.time then return a.time < b.time end
+				return a.idx < b.idx
+			end)
+
+			local chords, i = {}, 1
+			while i <= #list do
+				local chord = { time = list[i].time, step = list[i].step, notes = { list[i] } }
+				local j = i + 1
+				while j <= #list and list[j].time - chord.time <= 0.0005 do
+					chord.notes[#chord.notes + 1] = list[j]
+					j += 1
+				end
+				chords[#chords + 1] = chord
+				i = j
+			end
+
+			local n = #chords
+			if n == 0 then
+				self.actions, self.total = {}, 0
+				return
+			end
+
+			-- Step 2: RUBATO (local tempo breathing)
+			-- density_k = intervals per second in a +/-1 s window around chord k
+			-- (v5 counted chords, not intervals: a steady song got ratio 1.12
+			-- and was played about 0.4% too fast, drifting further every chord).
+			-- ratio     = density_k / songAverageDensity.
+			-- s_k       = 1 - rubato * tanh(ln(ratio))
+			-- Dense passage (ratio > 1) -> s_k < 1 -> the gap to the previous
+			-- chord shrinks, so we push ahead slightly. Sparse passage ->
+			-- s_k > 1 -> we linger. tanh caps the effect at +/- rubato.
+			-- Warped time: W_k = W_(k-1) + (t_k - t_(k-1)) * s_k
+			local WINDOW = 1.0
+			local span = math.max(chords[n].time - chords[1].time, 1)
+			local meanDensity = (n - 1) / span
+			local warped, scale = {}, {}
+			local lo, hi, W = 1, 1, chords[1].time
+			for k = 1, n do
+				local t = chords[k].time
+				while chords[lo].time < t - WINDOW do lo += 1 end
+				while hi < n and chords[hi + 1].time <= t + WINDOW do hi += 1 end
+				local winLen = math.min(t + WINDOW, chords[n].time) - math.max(t - WINDOW, chords[1].time)
+				local density = (hi - lo) / math.max(winLen, 0.25)
+				local ratio = math.max(density, 0.05) / math.max(meanDensity, 0.05)
+				local s = 1 - cfg.rubato * tanh(math.log(ratio))
+				if k > 1 then W += (t - chords[k - 1].time) * s end
+				warped[k], scale[k] = W, s
+			end
+			-- Pin the overall length: the local breathing stays, but the song
+			-- ends exactly when the score says, so the ETA timer stays honest
+			local rawSpan = warped[n] - warped[1]
+			local trueSpan = chords[n].time - chords[1].time
+			if rawSpan > 0.001 and trueSpan > 0.001 then
+				local fix = trueSpan / rawSpan
+				for k = 1, n do
+					warped[k] = chords[1].time + (warped[k] - chords[1].time) * fix
+				end
+			end
+
+			-- Step 2b (Human Mode): metrical position of every chord, in steps.
+			-- bp_k = bp_(k-1) + (t_k - t_(k-1)) / step_k, so [bpm=..] tempo
+			-- changes inside a sheet are followed correctly.
+			local beatPos = {}
+			if human then
+				local bp = 0
+				for k = 1, n do
+					if k > 1 then
+						bp += (chords[k].time - chords[k - 1].time) / math.max(chords[k].step, 0.02)
+					end
+					beatPos[k] = bp
+				end
+			end
+
+			-- Step 3: humanize every chord
+			local actions, id = {}, 0
+			local fatigue = 0 -- ms, creeps up while playing, reset by long rests
+			for k = 1, n do
+				local chord = chords[k]
+				local gapToNext = (k < n) and (chords[k + 1].time - chord.time) or 0.5
+				local gapPrev = (k > 1) and (chord.time - chords[k - 1].time) or 10
+				-- Fingers may spread over at most 35% of the gap to the next
+				-- chord, so fast passages never smear into each other
+				local spreadCap = math.max(0.004, gapToNext * 0.35)
+
+				-- VIRTUOSO LAYER (Human Mode only; stays 0 / 1 when OFF)
+				local humanShift, durMul = 0, 1
+				if human then
+					local bp = beatPos[k]
+					local nearest = math.floor(bp + 0.5)
+					local onBeat = math.abs(bp - nearest) < 0.12
+					local beatIdx = onBeat and nearest or math.floor(bp)
+
+					-- GROOVE: push / pull by beat index, off-beats lay back (swing)
+					local groove = H.grooveMs * GROOVE_PATTERN[beatIdx % 4 + 1]
+					if not onBeat then
+						groove += H.swingMs * math.sin(math.pi * (bp - math.floor(bp)))
+					end
+
+					-- DYNAMICS: strong beat = legato, weak beat = staccato
+					if onBeat and beatIdx % 4 == 0 then
+						durMul = H.legato
+					elseif onBeat and beatIdx % 2 == 0 then
+						durMul = 1
+					else
+						durMul = H.staccato
+					end
+
+					-- FATIGUE: a slow drift behind the grid; a long rest resets it
+					if gapPrev >= math.max(H.longRestSec, chord.step * 4) then
+						fatigue = 0
+					else
+						fatigue = math.min(H.fatigueMaxMs, fatigue + H.fatiguePerChordMs)
+					end
+
+					-- BREATH: a 5-10 ms hesitation before a huge chord
+					local breath = 0
+					if #chord.notes >= H.hugeChord and gapPrev >= 0.08 then
+						breath = rng:NextNumber(H.breathMinMs, H.breathMaxMs)
+						stats.breaths += 1
+					end
+
+					-- never let the shift reach into the neighbouring chords
+					humanShift = math.clamp((groove + fatigue + breath) / 1000, -gapPrev * 0.2, gapToNext * 0.4)
+				end
+
+				local left, right = {}, {}
+				for _, note in ipairs(chord.notes) do
+					if pitchOf(note.key) < HAND_SPLIT then
+						left[#left + 1] = note
+					else
+						right[#right + 1] = note
+					end
+				end
+
+				for h = 1, 2 do
+					local handName = (h == 1) and "left" or "right"
+					local notes = (h == 1) and left or right
+					if #notes > 0 then
+						-- HAND ASYMMETRY: each hand draws its own Gaussian error.
+						-- Left: wider sigma and a small late bias. Right: tighter
+						-- sigma and a small early bias. Both are clamped, and the
+						-- bias fades out when jitter is set low.
+						local hp = cfg.hands[handName]
+						local sigma = (cfg.jitterMs / 2) * hp.sigmaMul
+						local limit = cfg.jitterMs * hp.sigmaMul
+						local bias = hp.biasMs * math.min(1, cfg.jitterMs / 12)
+						local offset = (math.clamp(gaussian(rng, sigma), -limit, limit) + bias) / 1000
+
+						-- DYNAMIC STRUMMING: sort by pitch, random direction,
+						-- random style; cumulative per-finger delays are squeezed
+						-- if the total exceeds spreadCap
+						table.sort(notes, function(a, b) return pitchOf(a.key) < pitchOf(b.key) end)
+						if #notes > 1 and rng:NextInteger(0, 1) == 1 then reverse(notes) end
+						local lowMs, highMs = pickStrumStyle(rng)
+						local delays, total = { 0 }, 0
+						for q = 2, #notes do
+							total += rng:NextNumber(lowMs, highMs) / 1000
+							delays[q] = total
+						end
+						local squeeze = (total > spreadCap) and (spreadCap / total) or 1
+
+						for q, note in ipairs(notes) do
+							local pressAt = warped[k] + offset + humanShift + delays[q] * squeeze
+							-- HUMAN ERROR: 1 note in 500 stumbles by 30 ms
+							if human and gapToNext >= 0.045 and rng:NextInteger(1, H.errorOneIn) == 1 then
+								pressAt += H.stumbleMs / 1000
+								stats.stumbles += 1
+							end
+							pressAt = math.max(0, pressAt)
+							local v = cfg.durVariance
+							local dur = math.max(cfg.minDur, note.duration * scale[k] * durMul * (1 + rng:NextNumber(-v, v)))
+							-- PEDAL: bass notes ring on, overlapping the next chord by 20-60 ms
+							if human and handName == "left" then
+								local ring = gapToNext + rng:NextNumber(H.pedalMinMs, H.pedalMaxMs) / 1000
+								dur = math.max(dur, math.min(ring, dur * 2.2 + 0.06))
+							end
+							stats.notes += 1
+							id += 1
+							actions[#actions + 1] = { t = pressAt, kind = "press", key = note.key, id = id }
+							actions[#actions + 1] = { t = pressAt + dur, kind = "release", key = note.key, id = id }
+						end
+					end
+				end
+
+				-- GRACE NOTES: 10% of major chords get a micro-roll just before them
+				if human and #chord.notes >= 3 and gapPrev >= H.graceMinGap
+					and rng:NextNumber() < H.graceChance then
+					local roll = graceRoll(chord.notes)
+					if roll then
+						local g = rng:NextNumber(0.014, 0.022)
+						local strike = warped[k] + humanShift
+						if strike - 2 * g > 0 then
+							for r = 1, 2 do
+								local t0 = strike - (3 - r) * g
+								id += 1
+								actions[#actions + 1] = { t = t0, kind = "press", key = roll[r], id = id }
+								actions[#actions + 1] = { t = t0 + g * 0.85, kind = "release", key = roll[r], id = id }
+							end
+							stats.graces += 1
+						end
+					end
+				end
+			end
+
+			table.sort(actions, function(a, b)
+				if a.t ~= b.t then return a.t < b.t end
+				if a.kind ~= b.kind then return a.kind == "release" end
+				return a.id < b.id
+			end)
+			for ix, a in ipairs(actions) do a.ix = ix end -- position, used to rewind on pause
+			self.actions = actions
+			self.total = (#actions > 0) and actions[#actions].t or 0
+		end
+
+		function Engine:_gap()
+			return self.rng:NextNumber(self.cfg.gapMinMs, self.cfg.gapMaxMs) / 1000
+		end
+
+		-- status[id]: nil = not pressed yet, 1 = held, 2 = finished/cancelled
+		function Engine:_press(a)
+			local b = baseKey(a.key)
+			self.held[b] = { id = a.id, key = a.key }
+			self.status[a.id] = 1
+			if self.onKey then pcall(self.onKey, a.key, true) end
+			return self.backend.press(a.key)
+		end
+
+		function Engine:_release(key, id, clock)
+			local b = baseKey(key)
+			self.held[b] = nil
+			self.status[id] = 2
+			self.lastRelease[b] = clock
+			if self.onKey then pcall(self.onKey, key, false) end
+			return self.backend.release(key)
+		end
+
+		-- THROTTLE + RELEASE QUEUE
+		-- Due actions wait in a FIFO queue. Each frame we spend at most
+		-- `budget` SendKeyEvent calls, so a dense chord spreads over several
+		-- frames instead of flooding the input system. A press on a key that
+		-- is still down first releases it, then waits 10-15 ms.
+		-- v6: the queue is compacted in place (v5 built a new table per frame).
+		function Engine:_dispatch(clock, budget)
+			local q = self.queue
+			local n = #q
+			if n == 0 then return end
+			local held, status = self.held, self.status
+			local w = 0 -- write position of the kept actions
+			for idx = 1, n do
+				local a = q[idx]
+				local keepIt = false
+				if budget <= 0 then
+					keepIt = true
+				elseif a.notBefore and a.notBefore > clock then
+					keepIt = true
+				elseif a.kind == "release" then
+					local s = status[a.id]
+					if s == nil then
+						keepIt = true -- its press has not happened yet
+					elseif s == 1 then
+						budget -= self:_release(a.key, a.id, clock)
+					end -- s == 2: already released by overlap logic, drop
+				else
+					local b = baseKey(a.key)
+					local h = held[b]
+					if h then
+						budget -= self:_release(h.key, h.id, clock)
+						a.gapDone = true
+						a.notBefore = clock + self:_gap()
+						keepIt = true
+					else
+						local lr = self.lastRelease[b]
+						if lr and not a.gapDone then
+							a.gapDone = true
+							local readyAt = lr + self:_gap()
+							if readyAt > clock then
+								a.notBefore = readyAt
+								keepIt = true
+							else
+								budget -= self:_press(a)
+							end
+						else
+							budget -= self:_press(a)
+						end
+					end
+				end
+				if keepIt then
+					w += 1
+					q[w] = a
+				end
+			end
+			for idx = n, w + 1, -1 do q[idx] = nil end
+		end
+
+		function Engine:_step()
+			local clock = os.clock()
+			local dt = math.min(clock - self.lastClock, 1)
+			self.lastClock = clock
+			if self.state ~= "playing" then return end
+
+			-- Song time advances from the real clock, not from a frame
+			-- counter, so FPS drops never slow the music down
+			self.songTime += dt * self.speed
+			self.realElapsed += dt
+
+			local actions, status, queue = self.actions, self.status, self.queue
+			local n, c, songTime = #actions, self.cursor, self.songTime
+			while c <= n and actions[c].t <= songTime do
+				local a = actions[c]
+				local s = status[a.id]
+				if a.kind == "press" then
+					if s == nil then queue[#queue + 1] = a end -- presses replayed after a rewind are skipped
+				elseif s ~= 2 then
+					queue[#queue + 1] = a
+				end
+				c += 1
+			end
+			self.cursor = c
+
+			-- The call budget grows when frames are slow, so the same number
+			-- of key events per second still gets through at low FPS
+			local base = self.cfg.maxCallsPerFrame
+			local budget = math.clamp(math.floor(base * math.max(1, dt * 60) + 0.5), base, base * 4)
+			self:_dispatch(clock, budget)
+			if self.onTick then self.onTick(self:progress()) end
+
+			if c > n and #self.queue == 0 and self.songTime >= self.total + 0.05 then
+				local cb = self.onFinished
+				self:stop()
+				if cb then task.spawn(cb) end
+			end
+		end
+
+		-- Creates the single Heartbeat connection (never more than one)
+		function Engine:_connect()
+			if self.conn then return end
+			self.conn = RunService.Heartbeat:Connect(function()
+				local ok, err = pcall(function() self:_step() end)
+				if not ok then
+					warn("[PianoBot] engine error: " .. tostring(err))
+					self:stop()
+				end
+			end)
+		end
+
+		-- Removes the Heartbeat connection (used by pause, stop and destroy)
+		function Engine:_disconnect()
+			if self.conn then
+				self.conn:Disconnect()
+				self.conn = nil
+			end
+		end
+
+		function Engine:start()
+			if self.state ~= "idle" or #self.actions == 0 then return end
+			self.state = "playing"
+			self.songTime, self.realElapsed, self.cursor = 0, 0, 1
+			self.queue, self.held, self.status, self.lastRelease = {}, {}, {}, {}
+			self.lastClock = os.clock()
+			self:_connect()
+		end
+
+		-- Cancels queued presses and lifts all keys. With forPause = true the
+		-- queued notes that never sounded stay pending: the cursor is rewound to
+		-- the first of them, so RESUME plays them (v5 silently dropped them).
+		function Engine:_flush(forPause)
+			local status = self.status
+			local minIx
+			for _, a in ipairs(self.queue) do
+				if forPause and status[a.id] == nil then
+					if not minIx or a.ix < minIx then minIx = a.ix end
+				elseif a.kind == "press" then
+					status[a.id] = 2
+				end
+			end
+			self.queue = {}
+			local list = {}
+			for _, h in pairs(self.held) do list[#list + 1] = h end
+			for _, h in ipairs(list) do
+				status[h.id] = 2
+				if self.onKey then pcall(self.onKey, h.key, false) end
+				pcall(self.backend.release, h.key)
+			end
+			self.held = {}
+			if forPause and minIx and minIx < self.cursor then self.cursor = minIx end
+		end
+
+		function Engine:pause()
+			if self.state ~= "playing" then return end
+			self.state = "paused"
+			self:_disconnect() -- no Heartbeat work while paused
+			self:_flush(true)
+			pcall(self.backend.reset)
+		end
+
+		function Engine:resume()
+			if self.state ~= "paused" then return end
+			self.state = "playing"
+			self.lastClock = os.clock() -- paused time must not count as song time
+			self:_connect()
+		end
+
+		-- Jump to p (0..1) while playing or paused. Keys are lifted first and
+		-- presses before the new position are marked finished, so their
+		-- releases are dropped instead of waiting for a press that never comes.
+		function Engine:seek(p)
+			if self.state == "idle" or #self.actions == 0 then return end
+			self:_flush(false)
+			local actions = self.actions
+			local target = math.clamp(p, 0, 1) * self.total
+			local lo, hi = 1, #actions + 1
+			while lo < hi do
+				local mid = math.floor((lo + hi) / 2)
+				if actions[mid].t < target then lo = mid + 1 else hi = mid end
+			end
+			self.status = {}
+			for idx = 1, lo - 1 do
+				if actions[idx].kind == "press" then self.status[actions[idx].id] = 2 end
+			end
+			self.lastRelease = {}
+			self.cursor = lo
+			self.songTime = target
+			self.realElapsed = target / math.max(self.speed, 0.01)
+		end
+
+		function Engine:stop()
+			self:_disconnect()
+			if self.state ~= "idle" then self:_flush(false) end
+			self.state = "idle"
+			pcall(self.backend.reset)
+		end
+
+		-- Final cleanup: stop, then drop every table and callback
+		function Engine:destroy()
+			self:stop()
+			self.onFinished, self.onTick, self.onKey = nil, nil, nil
+			self.actions, self.queue, self.status, self.held = {}, {}, {}, {}
+		end
+	end
+
+	local Presets
+	do
+		----------------------------------------------------------------
+		-- 6. PRESETS
+		-- bpm = steps per minute. These are APPROXIMATE transcriptions;
+		-- paste a verified sheet into the box for exact melodies.
+		----------------------------------------------------------------
+		local rushA = "e t u [etu] [etu] [etu] e t u [etu] [etu] [etu] e t u [etu] [etu] [etu] e t u [etu] [etu] "
+		local rushB = "e t u [ryu] [ryu] [ryu] r y u [ryu] [ryu] [ryu] r y u [ryu] [ryu] [ryu] r y u [ryu] [ryu] "
+
+		local megaD = "y y d | p | | O | o | i y i o | "
+		local megaC = "t t s | o | | I | i | Y t Y i | "
+
+		Presets = {
+			{
+				name = "Rush E", full = "Rush E (Extended)", bpm = 400,
+				sheet = "// Rush E (extended): intro sections repeated\n" ..
+					rushA .. rushB .. "\n" .. rushA .. rushB .. "\n[etu] | [ryu] | [etu]",
+			},
+			{
+				name = "Megalovania", full = "Megalovania", bpm = 480,
+				sheet = "// Main riff, approximate\n" ..
+					megaD .. megaD .. "\n" .. megaC .. megaC .. "\n" .. megaD .. megaC .. "[yd]",
+			},
+			{
+				name = "Giorno", full = "Giorno's Theme", bpm = 220,
+				sheet = "// Placeholder riff, paste the real sheet for exact notes\n" ..
+					"[8y] y u o | [8y] y u o | [7r] r y i | [7r] r y i |\n" ..
+					"[9e] e r p | [9e] e r p | [8t] t y o | [8t] t y o | [tuo]",
+			},
+			{
+				name = "Bumblebee", full = "Flight of the Bumblebee", bpm = 800,
+				sheet = "// Chromatic-run style approximation, paste a real sheet for the exact piece\n" ..
+					"f D d S s a P p O o I i  i I o O p P a s S d D f\n" ..
+					"f D d S s a P p O o I i  i I o O p P a s S d D f\n" ..
+					"d S s a P p O o I i u  u i I o O p P a s S d\n" ..
+					"[fh] | [fh]",
+			},
+		}
+	end
+
+	local Web
+	do
+		----------------------------------------------------------------
+		-- 7. WEB: fetching and scraping virtualpianosheet.com
+		-- Everything here runs inside task.spawn, never on the UI thread.
+		----------------------------------------------------------------
+		local WEB = {
+			base = "https://virtualpianosheet.com",
+			listUrl = "https://virtualpianosheet.com/category/all",
+			proxy = "https://api.allorigins.win/raw?url=",
+			coverBase = "https://storage.virtualpianosheet.com/covers/",
+			-- free image converters (webp -> small jpg); Roblox cannot show webp
+			imgProxies = { "https://wsrv.nl/?url=", "https://images.weserv.nl/?url=" },
+		}
+		-- Site sheets: one token is about an eighth note, so steps = BPM * 2
+		local SITE_STEPS_PER_BEAT = 2
+
+		local function async(fn)
+			task.spawn(function()
+				local ok, err = pcall(fn)
+				if not ok then warn("[PianoBot] async error: " .. tostring(err)) end
+			end)
+		end
+
+		local function urlEncode(s)
+			return (s:gsub("[^%w%-_%.~]", function(c)
+				return ("%%%02X"):format(c:byte())
+			end))
+		end
+
+		local ENTITIES = { amp = "&", lt = "<", gt = ">", quot = '"', apos = "'", nbsp = " " }
+		local function htmlDecode(s)
+			s = s:gsub("&#x(%x+);", function(h)
+				local ok, c = pcall(utf8.char, tonumber(h, 16))
+				return ok and c or ""
+			end)
+			s = s:gsub("&#(%d+);", function(d)
+				local ok, c = pcall(utf8.char, tonumber(d))
+				return ok and c or ""
+			end)
+			s = s:gsub("&(%a+);", function(name) return ENTITIES[name] end)
+			return s
+		end
+
+		local function cleanText(s)
+			local t = s:gsub("<[^>]*>", " ")
+			t = htmlDecode(t)
+			t = t:gsub("%s+", " ")
+			t = t:gsub("^%s+", ""):gsub("%s+$", "")
+			return t
+		end
+
+		-- One HTTP GET. Executors expose request(); HttpService:GetAsync is the
+		-- fallback and only works in Studio or on servers.
+		local function buildHeaders(extra)
+			local h = { ["User-Agent"] = "Mozilla/5.0", ["Accept"] = "text/html,application/json" }
+			for k, v in pairs(extra or {}) do h[k] = v end
+			return h
+		end
+
+		local function rawGet(url, extraHeaders)
+			local fn
+			pcall(function()
+				fn = (syn and syn.request) or http_request or request or (http and http.request) or (fluxus and fluxus.request)
+			end)
+			if fn then
+				local ok, res = pcall(fn, {
+					Url = url, Method = "GET",
+					Headers = buildHeaders(extraHeaders),
+				})
+				if ok and type(res) == "table" then
+					local code = res.StatusCode or res.status_code
+					local body = res.Body or res.body
+					if (code == nil or code == 200) and type(body) == "string" and #body > 0 then
+						return body
+					end
+					return nil, "HTTP " .. tostring(code)
+				end
+				return nil, tostring(res)
+			end
+			local ok, body = pcall(function()
+				return game:GetService("HttpService"):GetAsync(url)
+			end)
+			if ok and type(body) == "string" and #body > 0 then return body end
+			return nil, tostring(body)
+		end
+
+		local function looksBlocked(body)
+			local head = body:sub(1, 4000):lower()
+			return head:find("just a moment", 1, true) ~= nil
+				or head:find("cf-chl", 1, true) ~= nil
+				or head:find("attention required", 1, true) ~= nil
+				or head:find("enable javascript and cookies", 1, true) ~= nil
+		end
+
+		-- Direct request, then the allorigins proxy; the whole sequence is
+		-- retried once, so a single dropped request never fails a song
+		local function fetchUrl(url)
+			local lastErr
+			for attempt = 1, 2 do
+				local body, err = rawGet(url)
+				if body and not looksBlocked(body) then return body end
+				lastErr = err or "blocked"
+				local body2, err2 = rawGet(WEB.proxy .. urlEncode(url))
+				if body2 and not looksBlocked(body2) then return body2 end
+				lastErr = tostring(lastErr) .. " / proxy: " .. tostring(err2 or "blocked")
+				if attempt == 1 then task.wait(0.6) end
+			end
+			return nil, lastErr
+		end
+
+		local function jsonDecode(raw)
+			local ok, data = pcall(function()
+				return game:GetService("HttpService"):JSONDecode(raw)
+			end)
+			if ok and type(data) == "table" then return data end
+			return nil
+		end
+
+		-- Inline tags keep text glued together (a sheet split into <span> per
+		-- note stays one line); every other tag starts a new line.
+		local INLINE_TAGS = {
+			span = true, b = true, i = true, em = true, strong = true, a = true, code = true,
+			mark = true, small = true, u = true, s = true, sub = true, sup = true, kbd = true,
+			abbr = true, font = true, label = true,
+		}
+
+		local function htmlToLines(html)
+			local h = html:gsub("<script.-</script>", ""):gsub("<style.-</style>", "")
+			h = h:gsub("<!%-%-.-%-%->", "")
+			h = h:gsub("<(/?)(%w+)[^>]*>", function(_, name)
+				if INLINE_TAGS[name:lower()] then return "" end
+				return "\n"
+			end)
+			h = htmlDecode(h)
+			local lines = {}
+			for line in h:gmatch("[^\n]+") do
+				local t = line:gsub("^%s+", ""):gsub("%s+$", "")
+				if #t > 0 then lines[#lines + 1] = t end
+			end
+			return lines
+		end
+
+		-- Decodes a JavaScript string literal body (used for Next.js payloads)
+		local JS_ESC = { n = "\n", r = "", t = " ", b = "", f = "", ['"'] = '"', ["\\"] = "\\", ["/"] = "/", ["'"] = "'" }
+		local function decodeJsString(s)
+			s = s:gsub("\\u(%x%x%x%x)", function(h)
+				local ok, c = pcall(utf8.char, tonumber(h, 16))
+				return ok and c or ""
+			end)
+			s = s:gsub("\\(.)", function(c) return JS_ESC[c] or c end)
+			return s
+		end
+
+		-- JSON keys that normally hold a sheet
+		local SHEET_KEYS = {
+			notes = true, note = true, sheet = true, sheets = true, content = true, notation = true,
+			letternotes = true, letter_notes = true, sheettext = true, sheet_text = true, text = true,
+			body = true, data = true, easy = true, intermediate = true, normal = true, advanced = true,
+			hard = true, lines = true, raw = true,
+		}
+
+		-- Calls fn(str, keyed) for every JSON string of at least 8 characters.
+		-- keyed = true when the string sits under a SHEET_KEYS key.
+		local function eachJsonString(text, fn)
+			local i, n = 1, #text
+			while i <= n do
+				local q = text:find('"', i, true)
+				if not q then break end
+				local j = q + 1
+				while true do
+					local k = text:find('[\\"]', j)
+					if not k then
+						j = n + 1
+						break
+					end
+					if text:sub(k, k) == "\\" then
+						j = k + 2
+					else
+						j = k
+						break
+					end
+				end
+				if j > n then break end
+				if j - q - 1 >= 8 then
+					local before = text:sub(math.max(1, q - 48), q - 1)
+					local key = before:match('"([%w_%-]+)"%s*:%s*$')
+					fn(text:sub(q + 1, j - 1), (key ~= nil and SHEET_KEYS[key:lower()]) == true)
+				end
+				i = j + 1
+			end
+		end
+
+		-- Does this text look like a Virtual Piano sheet rather than normal prose?
+		-- Handles compact sheets such as "[dq]ghjhf[dq]ghjhf" (no spaces at all),
+		-- spaced bracket sheets such as "[6g] - d 6 [gq] - [9d] -" and spaced
+		-- single-note sheets such as "d f h j h f d f h j".
+		local function isSheetLike(s)
+			if type(s) ~= "string" or #s < 24 or #s > 400000 then return false end
+			local _, bad = s:gsub("[^%w%s%[%]{}|%-!@$%%%^%*%(%)]", "")
+			if bad > #s * 0.03 then return false end
+			local _, open = s:gsub("%[", "")
+			local _, close = s:gsub("%]", "")
+			if open >= 2 and math.abs(open - close) <= 2 then
+				-- Rejects CSS class lists such as "w-[200px] gap-[2px] flex-col":
+				-- word-internal hyphens are common there and rare in sheets
+				local _, inner = s:gsub("%w%-[%w%[]", "")
+				local _, spaces = s:gsub("%s", "")
+				return inner <= #s * 0.06 and spaces <= #s * 0.4
+			end
+			local total, single, distinct, seen = 0, 0, 0, {}
+			for tok in s:gmatch("%S+") do
+				total += 1
+				if #tok == 1 then single += 1 end
+				if not seen[tok] then
+					seen[tok] = true
+					distinct += 1
+				end
+			end
+			-- A keyboard legend "1 2 3 4 5 q w e r" has no repeats; real sheets do
+			return total >= 8 and single / total >= 0.7 and distinct / total <= 0.8
+		end
+
+		-- Looser test for strings stored under a sheet key: needs brackets
+		local function keyedLooksLikeSheet(s)
+			if #s < 8 or #s > 400000 then return false end
+			if not (s:find("%[") and s:find("%]")) then return false end
+			local _, bad = s:gsub("[^%w%s%[%]{}|%-!@$%%%^%*%(%)]", "")
+			return bad <= #s * 0.05
+		end
+
+		local function cleanSheet(s)
+			s = htmlDecode(s)
+			s = s:gsub("\\n", "\n")
+			s = s:gsub("^%s+", ""):gsub("%s+$", "")
+			return s
+		end
+
+		-- Words of the site UI that can stick to the ends of a sheet
+		local UI_WORDS = {
+			easy = true, intermediate = true, advanced = true, trans = true, speed = true,
+			sustain = true, reset = true, bpm = true, levels = true, play = true, normal = true,
+			hard = true, language = true, english = true,
+		}
+
+		local function trimRun(run)
+			local tokens = {}
+			for tok in run:gmatch("%S+") do tokens[#tokens + 1] = tok end
+			local a, b = 1, #tokens
+			local function isUi(tok)
+				local l = tok:lower()
+				return UI_WORDS[l] == true or l:find("^trans%d*$") ~= nil
+			end
+			while a <= b and isUi(tokens[a]) do a += 1 end
+			while b >= a and isUi(tokens[b]) do b -= 1 end
+			return table.concat(tokens, " ", a, b)
+		end
+
+		-- Collects every sheet-like string (deduplicated, longest first)
+		local function newCollector()
+			local c = { found = {}, seen = {} }
+			function c.consider(s, keyed)
+				if type(s) ~= "string" or #s < 8 then return end
+				if not keyed and #s < 24 then return end
+				s = cleanSheet(s)
+				local ok = (keyed and keyedLooksLikeSheet(s)) or isSheetLike(s)
+				if not ok then return end
+				local st = analyzeSheet(s)
+				if st.singles + st.chords + st.runNotes < 4 then return end
+				local key = s:gsub("%s+", "")
+				if c.seen[key] then return end
+				c.seen[key] = true
+				c.found[#c.found + 1] = s
+			end
+			function c.walk(node, key, depth)
+				if depth > 16 then return end
+				-- an array of strings under a sheet key is one sheet split into lines
+				local allStrings, count = true, 0
+				for _, v in pairs(node) do
+					count += 1
+					if type(v) ~= "string" then allStrings = false end
+				end
+				if allStrings and count > 1 and key then
+					local parts = {}
+					for _, v in ipairs(node) do parts[#parts + 1] = v end
+					c.consider(table.concat(parts, " "), true)
+				end
+				for k, v in pairs(node) do
+					local lk = type(k) == "string" and k:lower() or key
+					if type(v) == "string" then
+						c.consider(v, lk ~= nil and SHEET_KEYS[lk] == true)
+					elseif type(v) == "table" then
+						c.walk(v, lk, depth + 1)
+					end
+				end
+			end
+			function c.result()
+				table.sort(c.found, function(a, b) return #a > #b end)
+				return c.found
+			end
+			return c
+		end
+
+		-- TIER 1: JSON ---------------------------------------------------
+		local function tier1Json(html)
+			local col = newCollector()
+
+			-- __NEXT_DATA__ (pages router)
+			local raw = html:match('<script id="__NEXT_DATA__"[^>]*>(.-)</script>')
+			if raw then
+				local data = jsonDecode(raw)
+				if data then col.walk(data, nil, 0) end
+			end
+
+			-- Next.js app router payloads: self.__next_f.push([1,"..."])
+			for chunk in html:gmatch('self%.__next_f%.push%(%[%d+,"(.-)"%]%)') do
+				eachJsonString(decodeJsString(chunk), col.consider)
+			end
+
+			-- Any other JSON script tag
+			for attrs, body in html:gmatch("<script([^>]*)>(.-)</script>") do
+				if (attrs:find("application/json", 1, true) or attrs:find("ld+json", 1, true))
+					and not attrs:find("__NEXT_DATA__", 1, true) then
+					local data = jsonDecode(body)
+					if data then col.walk(data, nil, 0) end
+				end
+			end
+			return col.result()
+		end
+
+		-- TIER 2: DOM / regex ----------------------------------------------
+		local RUN_PATTERN = "[%w%[%]{}|%-!@$%%%^%*%(%) ]+"
+
+		local function tier2Dom(html)
+			local col = newCollector()
+
+			-- Explicit text containers
+			for _, tag in ipairs({ "pre", "code", "textarea" }) do
+				for inner in html:gmatch("<" .. tag .. "[^>]*>(.-)</" .. tag .. ">") do
+					col.consider(table.concat(htmlToLines(inner), " "), true)
+				end
+			end
+
+			-- Elements whose class/id/data attributes mention a sheet. Only the
+			-- few matching opening tags are expanded, so this stays fast.
+			for pos, tag, attrs in html:gmatch("()<(%a%w*)([^>]*)>") do
+				local la = attrs:lower()
+				if la:find("sheet", 1, true) or la:find("notation", 1, true)
+					or la:find("letter", 1, true) or la:find("score", 1, true) then
+					local openEnd = pos + #tag + #attrs + 2
+					local closeAt = html:find("</" .. tag:lower() .. ">", openEnd, true)
+					if closeAt and closeAt - openEnd < 400000 then
+						col.consider(table.concat(htmlToLines(html:sub(openEnd, closeAt - 1)), " "), true)
+					end
+				end
+			end
+
+			-- Visible text lines, and runs of sheet characters inside them
+			for _, line in ipairs(htmlToLines(html)) do
+				col.consider(line, false)
+				for run in line:gmatch(RUN_PATTERN) do
+					if #run >= 24 then col.consider(trimRun(run), false) end
+				end
+			end
+			return col.result()
+		end
+
+		-- TIER 3: API ------------------------------------------------------
+		local function tier3Api(html, url, report)
+			local slug = url:match("/sheets/([^/?#]+)") or url:match("([^/?#]+)/?$")
+			if not slug then return nil end
+
+			local plain = html:gsub('\\"', '"')
+			local buildId = plain:match('"buildId"%s*:%s*"([^"]+)"')
+				or html:match("/_next/static/([%w_%-]+)/_buildManifest%.js")
+
+			local endpoints = {}
+			if buildId then
+				endpoints[#endpoints + 1] = WEB.base .. "/_next/data/" .. buildId .. "/sheets/" .. slug .. ".json"
+			end
+			for _, p in ipairs({ "/api/sheets/", "/api/sheet/", "/api/songs/", "/api/song/" }) do
+				endpoints[#endpoints + 1] = WEB.base .. p .. slug
+			end
+			endpoints[#endpoints + 1] = WEB.base .. "/virtual-piano-online?song=" .. slug
+
+			for _, ep in ipairs(endpoints) do
+				report("Tier 3: " .. ep:sub(#WEB.base + 1), AMBER)
+				local body = fetchUrl(ep)
+				if body then
+					local col = newCollector()
+					local data = jsonDecode(body)
+					if data then
+						col.walk(data, nil, 0)
+					else
+						for _, found in ipairs(tier1Json(body)) do col.consider(found, true) end
+						for _, found in ipairs(tier2Dom(body)) do col.consider(found, true) end
+					end
+					if #col.found > 0 then return col.result(), body end
+				end
+			end
+			return nil
+		end
+
+		-- TIER 4: raw fallback ---------------------------------------------
+		-- The largest chunk of text with more than 50 bracket characters
+		local function tier4Raw(html)
+			local best, bestLen = nil, 0
+			local function try(s)
+				if type(s) ~= "string" or #s <= bestLen then return end
+				local _, o = s:gsub("%[", "")
+				local _, c = s:gsub("%]", "")
+				if o + c <= 50 then return end
+				s = cleanSheet(s)
+				local _, bad = s:gsub("[^%w%s%[%]{}|%-!@$%%%^%*%(%)]", "")
+				if bad > #s * 0.1 then return end
+				best, bestLen = s, #s
+			end
+			for _, line in ipairs(htmlToLines(html)) do
+				try(line)
+				for run in line:gmatch(RUN_PATTERN) do try(trimRun(run)) end
+			end
+			local plain = html:gsub('\\"', '"')
+			eachJsonString(plain, function(s) try(s) end)
+			if best and analyzeSheet(best).chords > 0 then return { best } end
+			return {}
+		end
+
+		-- Runs the four tiers in order; every tier is isolated by pcall.
+		-- Returns: candidates, tierName, extraBody
+		local function extractSheets(html, url, report)
+			local tiers = {
+				{ "Tier 1 (JSON)", function() return tier1Json(html) end },
+				{ "Tier 2 (DOM/regex)", function() return tier2Dom(html) end },
+				{ "Tier 3 (API)", function() return tier3Api(html, url, report) end },
+				{ "Tier 4 (raw fallback)", function() return tier4Raw(html) end },
+			}
+			for _, tier in ipairs(tiers) do
+				report("Extracting notes: " .. tier[1] .. " ...", AMBER)
+				local ok, res, extra = pcall(tier[2])
+				if ok and type(res) == "table" and #res > 0 then
+					return res, tier[1], extra
+				end
+				if not ok then warn("[PianoBot] " .. tier[1] .. " failed: " .. tostring(res)) end
+			end
+			return nil
+		end
+
+		-- Prints the longest text lines of a page so a failed extraction can be debugged
+		local function dumpDiagnostics(html)
+			local lines = htmlToLines(html)
+			table.sort(lines, function(a, b) return #a > #b end)
+			warn(("[PianoBot] diagnostics: page %d chars, %d text lines. Longest lines:"):format(#html, #lines))
+			for i = 1, math.min(6, #lines) do
+				warn(("  %d chars: %s"):format(#lines[i], lines[i]:sub(1, 100)))
+			end
+		end
+
+		-- Fetch -> extract (4 tiers). Returns: candidates, tierName, bpmSource, problem
+		local function getSheets(song, report)
+			local problems = {}
+			for _, url in ipairs(song.urls) do
+				report("Fetching page...", AMBER)
+				local html, why = fetchUrl(url)
+				if not html then
+					problems[#problems + 1] = "fetch failed: " .. tostring(why)
+				else
+					local cands, tierName, extra = extractSheets(html, url, report)
+					if cands and #cands > 0 then
+						return cands, tierName, html .. "\n" .. (extra or "")
+					end
+					problems[#problems + 1] = ("no notes in the %d KB page"):format(math.floor(#html / 1024))
+					dumpDiagnostics(html)
+				end
+			end
+			return nil, nil, nil, table.concat(problems, "; ")
+		end
+
+		-- BPM: the number right after the word "BPM" (JSON field or page text)
+		local function extractBpm(html)
+			if type(html) ~= "string" or html == "" then return nil end
+			local plain = html:gsub('\\"', '"')
+			local v = plain:match('"[Bb][Pp][Mm]"%s*:%s*"?(%d+%.?%d*)')
+			if not v then
+				local text = table.concat(htmlToLines(html), "\n")
+				v = text:match("[Bb][Pp][Mm]%s*:?%s*(%d+)") or text:match("(%d+)%s*[Bb][Pp][Mm]")
+			end
+			v = tonumber(v)
+			if v and v >= 40 and v <= 300 then return v end
+			return nil
+		end
+
+		-- Metadata first (converted to steps per minute), heuristic second.
+		-- Returns: spm, human readable source text
+		local function suggestBpm(sheet, html)
+			local heuristic, info = calculateOptimalBPM(sheet)
+			if not heuristic then return nil, "no notes found" end
+			local meta = extractBpm(html)
+			if meta then
+				local spm = math.clamp(math.floor(meta * SITE_STEPS_PER_BEAT), 60, 800)
+				return spm, ("site BPM %d x %d"):format(meta, SITE_STEPS_PER_BEAT)
+			end
+			return heuristic, ("heuristic: %d notes, %d%% chords"):format(
+				info.events, math.floor(info.chordRatio * 100 + 0.5)
+			)
+		end
+
+		-- Song list -----------------------------------------------------
+		local NON_SONG = {
+			category = true, guides = true, favorites = true, about = true, contact = true,
+			["privacy-policy"] = true, ["terms-of-service"] = true, dmca = true,
+			["virtual-piano-online"] = true, ["virtual-piano-sheet-converter"] = true,
+			["logo.png"] = true, _next = true, api = true,
+		}
+
+		local function absoluteUrl(href)
+			if href:find("^https?://") then return href end
+			if href:sub(1, 1) == "/" then return WEB.base .. href end
+			return WEB.base .. "/" .. href
+		end
+
+		local function isSongHref(href)
+			if href == "" or href == "/" then return false end
+			if href:find("^mailto:") or href:find("^#") or href:find("^javascript:") then return false end
+			if href:find("^https?://") and not href:find("^https?://[^/]*virtualpianosheet%.com") then return false end
+			local path = href:gsub("^https?://[^/]+", "")
+			path = path:gsub("[?#].*$", "")
+			local first = path:match("^/?([^/]+)")
+			if not first or NON_SONG[first] then return false end
+			if first:find("%.%a%a%a?%a?$") then return false end -- files like .png/.css
+			return true
+		end
+
+		-- ==============================================================
+		-- v6: SONG METADATA (title, author, BPM, difficulty, cover art)
+		-- Strategy A reads the cards (<a> + <img> + text lines), B reads the
+		-- __NEXT_DATA__ JSON, C reads inline slug payloads. A is the base list,
+		-- B and C only fill what A is missing (merged by slug).
+		-- ==============================================================
+		local function urlDecode(s)
+			return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+		end
+
+		local DIFF_RANK = { Easy = 1, Intermediate = 2, Advanced = 3 }
+		local DIFF_WORDS = {
+			easy = "Easy", beginner = "Easy", simple = "Easy",
+			normal = "Intermediate", inter = "Intermediate", intermediate = "Intermediate",
+			medium = "Intermediate", mid = "Intermediate",
+			hard = "Advanced", adv = "Advanced", advanced = "Advanced", expert = "Advanced",
+		}
+
+		local function normDifficulty(word)
+			if type(word) ~= "string" then return nil end
+			return DIFF_WORDS[(word:lower():gsub("[^%a]", ""))]
+		end
+
+		-- "Easy / Inter. / Adv." -> { Easy = true, Intermediate = true, Advanced = true }
+		-- Only accepts text made of level words and nothing else, so a title
+		-- such as "Easy On Me" is never mistaken for a level line.
+		local function levelsFromText(text)
+			if type(text) ~= "string" or #text > 60 then return nil end
+			local levels, any = {}, false
+			for word in text:gmatch("%a+") do
+				local d = normDifficulty(word)
+				if not d then return nil end
+				levels[d] = true
+				any = true
+			end
+			return any and levels or nil
+		end
+
+		local function hardestLevel(levels)
+			local best, rank = nil, 0
+			for name, on in pairs(levels or {}) do
+				if on and (DIFF_RANK[name] or 0) > rank then
+					best, rank = name, DIFF_RANK[name]
+				end
+			end
+			return best
+		end
+
+		-- A guess from the tempo, used only when the site gives no level
+		local function estimateDifficulty(bpm)
+			if type(bpm) ~= "number" then return nil end
+			if bpm >= 150 then return "Advanced" end
+			if bpm >= 105 then return "Intermediate" end
+			return "Easy"
+		end
+
+		local function collectLevels(value, out)
+			local t = type(value)
+			if t == "string" then
+				for word in value:gmatch("%a+") do
+					local d = normDifficulty(word)
+					if d then out[d] = true end
+				end
+			elseif t == "table" then
+				for k, v in pairs(value) do
+					if type(k) == "number" then
+						collectLevels(v, out)
+					elseif v then
+						local d = normDifficulty(k)
+						if d then out[d] = true end
+					end
+				end
+			end
+		end
+
+		local function cleanTitle(s)
+			s = tostring(s or "")
+			s = s:gsub("%s*[Vv]irtual [Pp]iano [Ss]heets?%s*$", "")
+			s = s:gsub("^%s+", ""):gsub("%s+$", "")
+			return s
+		end
+
+		local function titleFromSlug(slug)
+			local s = tostring(slug or ""):gsub("[-_]+", " ")
+			s = s:gsub("(%a)([%w']*)", function(a, b) return a:upper() .. b end)
+			return s
+		end
+
+		local function sameText(a, b)
+			return (a:lower():gsub("[^%w]", "")) == (b:lower():gsub("[^%w]", ""))
+		end
+
+		local function attrOf(tag, name)
+			return tag:match("%s" .. name .. '%s*=%s*"([^"]*)"')
+				or tag:match("%s" .. name .. "%s*=%s*'([^']*)'")
+		end
+
+		-- Cover URL cleanup: unwraps Next.js /_next/image?url=..., makes the
+		-- address absolute, drops logos and data: placeholders
+		local function normalizeCoverUrl(u)
+			if type(u) ~= "string" or u == "" then return nil end
+			u = htmlDecode(u):gsub("^%s+", ""):gsub("%s+$", "")
+			if u:find("/_next/image", 1, true) then
+				local inner = u:match("[?&]url=([^&]+)")
+				if inner then u = urlDecode(inner) end
+			end
+			if u:sub(1, 2) == "//" then
+				u = "https:" .. u
+			elseif u:sub(1, 1) == "/" then
+				u = WEB.base .. u
+			elseif not u:find("^https?://") then
+				return nil
+			end
+			if u:lower():find("logo", 1, true) then return nil end
+			return u
+		end
+
+		-- First usable image of a card: lazy-load attributes first, src last
+		local function coverFromHtml(inner)
+			local tag = inner:match("<[Ii][Mm][Gg]%s[^>]*>")
+			if not tag then return nil, nil end
+			local alt = attrOf(tag, "alt")
+			for _, name in ipairs({ "data%-src", "data%-lazy%-src", "data%-original", "srcset", "data%-srcset", "src" }) do
+				local v = attrOf(tag, name)
+				if v and v ~= "" then
+					if name:find("srcset", 1, true) then v = v:match("^%s*([^%s,]+)") end
+					local cover = v and normalizeCoverUrl(v)
+					if cover then return cover, alt end
+				end
+			end
+			return nil, alt
+		end
+
+		local AUTHOR_SKIP = { new = true, hot = true, free = true, premium = true, popular = true, trending = true, pro = true, vip = true }
+
+		-- One card -> one song record. Lines are the visible text of the card:
+		-- title, author, "Author · 128 BPM", "Easy / Inter." in any order.
+		local function songFromCard(lines, alt, url, cover)
+			local slug = url:match("/sheets/([^/?#]+)") or url:match("([^/?#]+)/?$")
+			-- "BPM" and the number may sit on two lines
+			local pairBpm
+			for idx = 1, #lines - 1 do
+				if lines[idx]:lower() == "bpm" and lines[idx + 1]:match("^%d+$") then pairBpm = tonumber(lines[idx + 1]) end
+			end
+			local altTitle = alt and cleanTitle(htmlDecode(alt)) or nil
+			if altTitle == "" then altTitle = nil end
+
+			-- ratings such as "5.0(5)" and bare numbers carry no data
+			local texts = {}
+			for _, l in ipairs(lines) do
+				if #l >= 1 and not l:match("^[%d%.%s%(%)%+%-]+$") then texts[#texts + 1] = l end
+			end
+
+			local title, first = nil, 1
+			if texts[1] then
+				local looksMeta = texts[1]:find("[Bb][Pp][Mm]") ~= nil or levelsFromText(texts[1]) ~= nil
+				if altTitle then
+					if not looksMeta and (sameText(texts[1], altTitle) or #texts >= 3) then
+						title, first = texts[1], 2
+					else
+						title = altTitle -- the card text has no title line: use the image alt
+					end
+				elseif not looksMeta then
+					title, first = texts[1], 2
+				end
+			end
+			title = cleanTitle(title or altTitle or titleFromSlug(slug))
+			if #title < 2 or #title > 90 then return nil end
+
+			local song = { title = title, urls = { url }, slug = slug, cover = cover, bpm = pairBpm }
+			for idx = first, #texts do
+				local l = texts[idx]
+				local lv = levelsFromText(l)
+				if lv then
+					song.levels = song.levels or {}
+					for d in pairs(lv) do song.levels[d] = true end
+				else
+					local bpm = l:match("(%d+)%s*[Bb][Pp][Mm]") or l:match("[Bb][Pp][Mm]%s*[:=]?%s*(%d+)")
+					if bpm and not song.bpm then song.bpm = tonumber(bpm) end
+					local who = l:gsub("%d+%s*[Bb][Pp][Mm]", " "):gsub("[Bb][Pp][Mm]%s*[:=]?%s*%d*", " ")
+					who = who:gsub("·", " "):gsub("•", " "):gsub("|", " ")
+					who = who:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+					if who ~= "" and #who <= 60 and not song.author and not sameText(who, title)
+					and not AUTHOR_SKIP[who:lower()] then
+						song.author = who
+					end
+				end
+			end
+			return song
+		end
+
+		-- Strategy A: <a href="/sheets/slug"> cards (the real URL scheme of the site)
+		local function songsFromAnchors(html)
+			local sheets, generic, seen = {}, {}, {}
+			for attrs, inner in html:gmatch("<a%s+([^>]-)>(.-)</a>") do
+				local href = attrs:match('href="([^"]*)"') or attrs:match("href='([^']*)'")
+				if href and isSongHref(href) then
+					local url = absoluteUrl(href)
+					if not seen[url] then
+						local cover, alt = coverFromHtml(inner)
+						local entry = songFromCard(htmlToLines(inner), alt, url, cover)
+						if entry then
+							seen[url] = true
+							if href:find("/sheets/[^/?#]+") then
+								sheets[#sheets + 1] = entry
+							else
+								generic[#generic + 1] = entry
+							end
+						end
+					end
+				end
+			end
+			if #sheets >= 3 then return sheets end
+			return generic
+		end
+
+		local function jsonStr(node, ...)
+			for i = 1, select("#", ...) do
+				local v = node[(select(i, ...))]
+				if type(v) == "string" and v ~= "" then return v end
+				if type(v) == "table" and type(v.name) == "string" and v.name ~= "" then return v.name end
+			end
+			return nil
+		end
+
+		-- Strategy B: __NEXT_DATA__ JSON (objects with a title and a slug/url)
+		local function songsFromNextData(html)
+			local raw = html:match('<script id="__NEXT_DATA__"[^>]*>(.-)</script>')
+			local data = raw and jsonDecode(raw)
+			if not data then return {} end
+			local out, seen = {}, {}
+			local function walk(node, depth)
+				if depth > 14 or type(node) ~= "table" then return end
+				local title = node.title or node.name or node.songName
+				local slug = node.slug or node.url or node.path or node.href
+				if type(title) == "string" and (type(slug) == "string" or type(slug) == "number") then
+					slug = tostring(slug)
+					if not seen[slug] and not NON_SONG[slug:gsub("^/", "")] then
+						seen[slug] = true
+						local urls
+						if slug:find("^/") or slug:find("^https?://") then
+							urls = { absoluteUrl(slug) }
+						else
+							urls = { WEB.base .. "/sheets/" .. slug, WEB.base .. "/" .. slug }
+						end
+						local key = slug:match("/sheets/([^/?#]+)") or (slug:gsub("^/", ""))
+						local song = {
+							title = cleanTitle(title), urls = urls, slug = key,
+							author = jsonStr(node, "author", "artist", "composer", "singer", "authorName"),
+							bpm = tonumber(node.bpm),
+							cover = normalizeCoverUrl(jsonStr(node, "cover", "coverUrl", "cover_url", "coverImage",
+								"image", "imageUrl", "image_url", "thumbnail", "thumb", "img", "poster")),
+						}
+						local lv = {}
+						collectLevels(node.difficulty, lv)
+						collectLevels(node.level, lv)
+						collectLevels(node.levels, lv)
+						collectLevels(node.difficulties, lv)
+						-- sheet objects keep one text per level under easy / normal / hard
+						for k, v in pairs(node) do
+							if type(k) == "string" and type(v) == "string" and #v > 8 then
+								local d = normDifficulty(k)
+								if d then lv[d] = true end
+							end
+						end
+						if next(lv) then song.levels = lv end
+						out[#out + 1] = song
+					end
+				end
+				for _, v in pairs(node) do
+					if type(v) == "table" then walk(v, depth + 1) end
+				end
+			end
+			walk(data, 0)
+			return out
+		end
+
+		-- Strategy C: inline JSON/RSC payloads with "slug" fields next to a title
+		local function songsFromSlugs(html)
+			local u = html:gsub('\\"', '"')
+			local out, seen = {}, {}
+			for pos, slug in u:gmatch('()"slug"%s*:%s*"([^"]+)"') do
+				local win = u:sub(math.max(1, pos - 300), pos + 500)
+				local title = win:match('"title"%s*:%s*"([^"]+)"') or win:match('"name"%s*:%s*"([^"]+)"')
+				if title and not seen[slug] and not NON_SONG[slug] then
+					seen[slug] = true
+					local song = {
+						title = cleanTitle(cleanText(title)), urls = { WEB.base .. "/sheets/" .. slug }, slug = slug,
+						author = win:match('"artist"%s*:%s*"([^"]+)"') or win:match('"author"%s*:%s*"([^"]+)"'),
+						bpm = tonumber(win:match('"bpm"%s*:%s*"?(%d+)')),
+					}
+					local c = win:match('"cover[%w_]*"%s*:%s*"([^"]+)"') or win:match('"thumb[%w_]*"%s*:%s*"([^"]+)"')
+						or win:match('"image[%w_]*"%s*:%s*"([^"]+)"')
+					song.cover = c and normalizeCoverUrl(c)
+					local lv = {}
+					collectLevels(win:match('"difficulty"%s*:%s*"(%a+)"'), lv)
+					if next(lv) then song.levels = lv end
+					out[#out + 1] = song
+				end
+			end
+			return out
+		end
+
+		local function songSlug(song)
+			if song.slug then return song.slug end
+			local u = song.urls and song.urls[1] or ""
+			return u:match("/sheets/([^/?#]+)") or u:match("([^/?#]+)/?$") or song.title
+		end
+
+		-- Fills the fields that `base` is missing from `extra`
+		local function mergeInto(base, extra)
+			for k, v in pairs(extra) do
+				if k == "levels" then
+					base.levels = base.levels or {}
+					for d in pairs(v) do base.levels[d] = true end
+				elseif base[k] == nil and v ~= nil then
+					base[k] = v
+				end
+			end
+		end
+
+		-- Last touch on every record: sane BPM, hardest known level, cover guess
+		local function finalizeSong(song)
+			song.slug = songSlug(song)
+			if type(song.bpm) ~= "number" or song.bpm < 30 or song.bpm > 400 then song.bpm = nil end
+			if song.levels and next(song.levels) == nil then song.levels = nil end
+			if not song.difficulty and song.levels then song.difficulty = hardestLevel(song.levels) end
+			if not song.cover and song.slug then
+				-- the covers of this site follow one pattern: /covers/<slug>.webp
+				song.cover = WEB.coverBase .. song.slug .. ".webp"
+				song.coverGuessed = true
+			end
+			return song
+		end
+
+		-- Returns: songs (merged, with metadata), total number the page announces
+		local function parseSongList(html)
+			local lists = {}
+			for _, strategy in ipairs({ songsFromAnchors, songsFromNextData, songsFromSlugs }) do
+				local ok, found = pcall(strategy, html)
+				lists[#lists + 1] = (ok and #found >= 3) and found or {}
+			end
+			local base
+			for _, l in ipairs(lists) do
+				if #l >= 3 then
+					base = l
+					break
+				end
+			end
+			if not base then return {}, nil end
+			local bySlug = {}
+			for _, s in ipairs(base) do bySlug[songSlug(s)] = s end
+			for _, l in ipairs(lists) do
+				if l ~= base then
+					for _, s in ipairs(l) do
+						local mine = bySlug[songSlug(s)]
+						if mine then mergeInto(mine, s) end
+					end
+				end
+			end
+			for idx, s in ipairs(base) do
+				finalizeSong(s)
+				s.order = idx
+			end
+			local total = html:match("(%d[%d,]*)%s+[Ss]heets")
+			total = total and tonumber((total:gsub(",", ""))) or nil
+			return base, total
+		end
+
+		-- "Levels" label followed by "Easy / Inter." on a sheet page
+		local function levelsFromPage(html)
+			local lines = htmlToLines(html)
+			for i, l in ipairs(lines) do
+				if l:lower() == "levels" and lines[i + 1] then
+					local lv = levelsFromText(lines[i + 1])
+					if lv then return lv end
+				end
+			end
+			return nil
+		end
+
+		-- Tags every song with the levels it offers by reading the site's three
+		-- difficulty filters once. All-or-nothing: a filter that returns as many
+		-- songs as the full list does not filter, so it carries no information.
+		local function enrichLevels(list, report)
+			local bySlug = {}
+			for _, s in ipairs(list) do bySlug[songSlug(s)] = s end
+			local results = {}
+			for _, f in ipairs({ { "easy", "Easy" }, { "normal", "Intermediate" }, { "hard", "Advanced" } }) do
+				report("Reading the " .. f[2] .. " level list...", AMBER)
+				local body = fetchUrl(WEB.listUrl .. "?difficulty=" .. f[1])
+				if not body then return false end
+				local ok, found = pcall(songsFromAnchors, body)
+				if not ok or #found == 0 or #found >= #list * 0.97 then return false end
+				results[#results + 1] = { f[2], found }
+			end
+			for _, r in ipairs(results) do
+				for _, s in ipairs(r[2]) do
+					local mine = bySlug[songSlug(s)]
+					if mine then
+						mine.levels = mine.levels or {}
+						mine.levels[r[1]] = true
+					end
+				end
+			end
+			for _, s in ipairs(list) do
+				s.difficulty = hardestLevel(s.levels) or s.difficulty
+			end
+			return true
+		end
+
+		Web = {
+			WEB = WEB, async = async, urlEncode = urlEncode, urlDecode = urlDecode, rawGet = rawGet,
+			fetchUrl = fetchUrl, jsonDecode = jsonDecode, getSheets = getSheets, extractBpm = extractBpm,
+			suggestBpm = suggestBpm, parseSongList = parseSongList, songsFromAnchors = songsFromAnchors,
+			enrichLevels = enrichLevels, levelsFromPage = levelsFromPage, estimateDifficulty = estimateDifficulty,
+			hardestLevel = hardestLevel, songSlug = songSlug, finalizeSong = finalizeSong, cleanText = cleanText,
+			DIFF_RANK = DIFF_RANK, normDifficulty = normDifficulty,
+		}
+	end
+
+	----------------------------------------------------------------
+	-- 7c. COVER ART (Images) AND HISTORY (Store)
+	-- Images: Roblox can only show PNG / JPEG, and this site serves .webp, so
+	--   covers are fetched through a free converter as small JPEGs, written
+	--   with writefile, shown with getcustomasset, cached on disk and loaded
+	--   at most 3 at a time. Without those executor functions the cards simply
+	--   keep their "NO COVER" placeholder.
+	-- Store: SAVE / LOAD LAST history and settings. Uses a JSON file when the
+	--   executor has writefile / readfile, otherwise it lives in memory.
+	----------------------------------------------------------------
+	local Images = {
+		enabled = false, dir = "PianoBot_v6/covers",
+		cache = {}, queue = {}, active = 0, maxActive = 3,
+	}
+
+	do
+		local IMG_HEADERS = {
+			["Accept"] = "image/png,image/jpeg;q=0.9,*/*;q=0.1",
+			["Referer"] = Web.WEB.base .. "/",
+		}
+
+		-- Only PNG and JPEG are accepted: WebP, GIF, AVIF and HTML error pages are rejected
+		local function imageFormat(bytes)
+			if type(bytes) ~= "string" or #bytes < 12 then return nil end
+			local b1, b2, b3, b4 = bytes:byte(1, 4)
+			if b1 == 0x89 and b2 == 0x50 and b3 == 0x4E and b4 == 0x47 then return "png" end
+			if b1 == 0xFF and b2 == 0xD8 and b3 == 0xFF then return "jpg" end
+			return nil
+		end
+
+		local function checksum(s)
+			local h = 5381
+			for i = 1, #s do
+				h = (h * 33 + s:byte(i)) % 4294967296
+			end
+			return ("%08x"):format(h)
+		end
+
+		local function assetOf(path)
+			local fn = getcustomasset or getsynasset
+			if not fn then return nil end
+			local ok, res = pcall(fn, path)
+			if ok and type(res) == "string" and res ~= "" then return res end
+			return nil
+		end
+
+		function Images.init()
+			Images.enabled = type(writefile) == "function"
+				and (type(getcustomasset) == "function" or type(getsynasset) == "function")
+			if not Images.enabled then return end
+			pcall(function()
+				if type(isfolder) == "function" and type(makefolder) == "function" then
+					if not isfolder("PianoBot_v6") then makefolder("PianoBot_v6") end
+					if not isfolder(Images.dir) then makefolder(Images.dir) end
+				end
+			end)
+			-- housekeeping: the covers are tiny, but the folder must not grow forever
+			pcall(function()
+				if type(listfiles) == "function" and type(delfile) == "function" then
+					local files = listfiles(Images.dir)
+					if #files > 300 then
+						for _, f in ipairs(files) do pcall(delfile, f) end
+					end
+				end
+			end)
+		end
+
+		-- Where to download from. .webp covers go through the converter first.
+		local function candidates(url)
+			local list = {}
+			local lower = url:lower()
+			if not (lower:find("%.webp") or lower:find("%.avif")) then list[#list + 1] = url end
+			for _, proxy in ipairs(Web.WEB.imgProxies) do
+				list[#list + 1] = proxy .. Web.urlEncode(url) .. "&w=128&h=128&fit=cover&output=jpg&q=82"
+			end
+			return list
+		end
+
+		-- Returns a rbxasset:// string, or nil. Runs inside a task thread.
+		function Images.load(url)
+			local name = ("%s_%s"):format((url:match("([%w%-_]+)%.%a+$") or "cover"):sub(1, 40), checksum(url))
+			-- already on disk from an earlier session?
+			if type(isfile) == "function" then
+				for _, ext in ipairs({ "jpg", "png" }) do
+					local path = ("%s/%s.%s"):format(Images.dir, name, ext)
+					local ok, exists = pcall(isfile, path)
+					if ok and exists then
+						local asset = assetOf(path)
+						if asset then return asset end
+					end
+				end
+			end
+			for _, cand in ipairs(candidates(url)) do
+				if not alive then return nil end
+				local body = Web.rawGet(cand, IMG_HEADERS) or Web.rawGet(cand) -- some executors refuse custom headers
+				local fmt = imageFormat(body)
+				if fmt then
+					local path = ("%s/%s.%s"):format(Images.dir, name, fmt)
+					if pcall(writefile, path, body) then
+						local asset = assetOf(path)
+						if asset then return asset end
+					end
+				end
+			end
+			return nil
+		end
+
+		-- cb(asset or nil) is called when the cover is ready (possibly at once)
+		function Images.fetch(url, cb)
+			if not Images.enabled or type(url) ~= "string" or url == "" then
+				cb(nil)
+				return
+			end
+			local hit = Images.cache[url]
+			if hit ~= nil then
+				cb(hit or nil)
+				return
+			end
+			Images.queue[#Images.queue + 1] = { url = url, cb = cb }
+			Images.pump()
+		end
+
+		-- At most maxActive downloads at a time
+		function Images.pump()
+			while alive and Images.active < Images.maxActive and #Images.queue > 0 do
+				local job = table.remove(Images.queue, 1)
+				Images.active += 1
+				task.spawn(function()
+					local asset
+					pcall(function() asset = Images.load(job.url) end)
+					Images.active -= 1
+					Images.cache[job.url] = asset or false
+					if alive then
+						pcall(job.cb, asset)
+						Images.pump()
+					end
+				end)
+			end
+		end
+
+		function Images.shutdown()
+			table.clear(Images.queue)
+			table.clear(Images.cache)
+		end
+	end
+
+	local Store = {
+		dir = "PianoBot_v6", file = "PianoBot_v6/history.json", max = 25,
+		items = {}, prefs = {}, persistent = false,
+	}
+
+	function Store.init()
+		Store.persistent = type(writefile) == "function" and type(readfile) == "function"
+			and type(isfile) == "function"
+		if not Store.persistent then return end
+		pcall(function()
+			if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder(Store.dir) then
+				makefolder(Store.dir)
+			end
+		end)
+		pcall(function()
+			if isfile(Store.file) then
+				local data = Web.jsonDecode(readfile(Store.file))
+				if data then
+					if type(data.items) == "table" then
+						for _, it in ipairs(data.items) do
+							if type(it) == "table" and type(it.sheet) == "string" then
+								Store.items[#Store.items + 1] = it
+							end
+						end
+					end
+					if type(data.prefs) == "table" then Store.prefs = data.prefs end
+				end
+			end
+		end)
+	end
+
+	function Store.flush()
+		if not Store.persistent then return false end
+		local ok = pcall(function()
+			writefile(Store.file, HttpService:JSONEncode({ v = 1, items = Store.items, prefs = Store.prefs }))
+		end)
+		-- the executor refused the write: keep working from memory and say so truthfully
+		if not ok then Store.persistent = false end
+		return ok
+	end
+
+	-- Newest first. Saving the same sheet again moves it to the front.
+	function Store.push(title, bpm, sheet)
+		for i, it in ipairs(Store.items) do
+			if it.sheet == sheet then
+				table.remove(Store.items, i)
+				break
+			end
+		end
+		table.insert(Store.items, 1, { title = title, bpm = bpm, sheet = sheet, time = os.time() })
+		while #Store.items > Store.max do table.remove(Store.items) end
+		return Store.flush()
+	end
+
+	Images.init()
+	Store.init()
+
+	----------------------------------------------------------------
+	-- 8. GUI CORE: connections, tweens, 3D piano keys, windows, toasts
+	----------------------------------------------------------------
+	local conns = {} -- every UI connection, disconnected when the window closes
+	local function track(c)
+		conns[#conns + 1] = c
+		return c
+	end
+
+	-- Song cards are rebuilt on every search; their events get their own bag
+	-- (v5 kept 4 dead connections per card forever)
+	local rowConns = {}
+	local function trackRow(c)
+		rowConns[#rowConns + 1] = c
+		return c
+	end
+	local function clearRowConns()
+		for _, c in ipairs(rowConns) do
+			pcall(function() c:Disconnect() end)
+		end
+		table.clear(rowConns)
+	end
+
+	-- TweenService helpers: one live tween per object, all cancelled on close
+	local TWEEN_FAST = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local TWEEN_MED = TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+	local activeTweens = setmetatable({}, { __mode = "k" })
+	local ambientTweens = {}
+
+	local function tweenTo(obj, info, props)
+		local prev = activeTweens[obj]
+		if prev then prev:Cancel() end
+		local tw = TweenService:Create(obj, info, props)
+		activeTweens[obj] = tw
+		tw:Play()
+		return tw
+	end
+
+	local function make(class, props, parent)
+		local obj = Instance.new(class)
+		for k, v in pairs(props) do obj[k] = v end
+		obj.Parent = parent
+		return obj
+	end
+
+	local function round(obj, radius)
+		make("UICorner", { CornerRadius = UDim.new(0, radius or 8) }, obj)
+	end
+
+	local function stroke(obj, color, thickness, transparency)
+		return make("UIStroke", {
+			Color = color, Thickness = thickness or 1, Transparency = transparency or 0,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		}, obj)
+	end
+
+	-- Metallic outline: a silver gradient that slowly rotates around the window
+	local function silverStroke(parent, thickness)
+		local s = stroke(parent, WHITE, thickness or 2, 0.1)
+		local g = make("UIGradient", {
+			Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(96, 98, 106)),
+				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(246, 247, 251)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(96, 98, 106)),
+			}),
+		}, s)
+		local tw = TweenService:Create(
+			g, TweenInfo.new(10, Enum.EasingStyle.Linear, Enum.EasingDirection.In, -1), { Rotation = 360 }
+		)
+		tw:Play()
+		ambientTweens[#ambientTweens + 1] = tw
+		return s
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "PianoBotGui"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 999
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling -- ZIndex only orders siblings
+
+	-- Parent to gethui() -> CoreGui -> PlayerGui, each guarded by pcall
+	local parented = false
+	local parentGetters = {
+		function() return gethui and gethui() end,
+		function() return game:GetService("CoreGui") end,
+		function() return Players.LocalPlayer:WaitForChild("PlayerGui", 5) end,
+	}
+	for _, getParent in ipairs(parentGetters) do
+		local ok, p = pcall(getParent)
+		if ok and p then
+			pcall(function()
+				local old = p:FindFirstChild("PianoBotGui")
+				if old then old:Destroy() end
+			end)
+			local setOk = pcall(function() gui.Parent = p end)
+			if setOk and gui.Parent == p then
+				parented = true
+				break
+			end
+		end
+	end
+	if not parented then
+		warn("[PianoBot] Could not parent the GUI anywhere (gethui/CoreGui/PlayerGui all failed)")
+		return
+	end
+
+	-- Shared state and widget references (tables keep main() far below the
+	-- 200-local limit that v5 was already touching)
+	local S = {
+		engine = nil,         -- current Engine instance
+		speed = 1,            -- value of the speed slider
+		baseSeconds = 0,      -- duration of the loaded sheet at 1.0x
+		human = false,        -- HUMAN MODE flag (the toggle flips it)
+		title = "Custom sheet",
+		autoLowered = false,  -- speed was lowered automatically (BPM > 400)
+		userSpeed = 1,        -- the speed to give back afterwards
+		rng = Random.new(),
+	}
+	local UI = {}
+	local toast -- defined below
+
+	local function setStatus(text, color)
+		if UI.status then
+			UI.status.Text = "STATUS:  " .. text
+			UI.status.TextColor3 = color or WHITE
+		end
+	end
+
+	-- Wraps handlers so an error shows a toast instead of crashing
+	local function safe(fn)
+		return function(...)
+			local ok, err = pcall(fn, ...)
+			if not ok then
+				warn("[PianoBot] " .. tostring(err))
+				if toast then toast("Error: " .. tostring(err), "error") end
+			end
+		end
+	end
+
+	-- One InputChanged listener serves every drag and slider (v5 had three)
+	local moveHandlers = {}
+	local function onMove(fn)
+		moveHandlers[#moveHandlers + 1] = fn
+	end
+	track(UserInputService.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch then
+			for i = 1, #moveHandlers do moveHandlers[i](input) end
+		end
+	end))
+
+	-- Dragging for mouse and touch; optional onTap if barely moved
+	local function makeDraggable(handle, target, onTap)
+		local dragging, dragStart, startPos, moved = false, nil, nil, 0
+		track(handle.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.Touch then
+				dragging, moved = true, 0
+				dragStart, startPos = input.Position, target.Position
+				local changed
+				changed = input.Changed:Connect(function()
+					if input.UserInputState == Enum.UserInputState.End then
+						dragging = false
+						changed:Disconnect() -- no leaked per-input connection
+						if onTap and moved < 6 then safe(onTap)() end
+					end
+				end)
+			end
+		end))
+		onMove(function(input)
+			if dragging and dragStart then
+				local d = input.Position - dragStart
+				moved = math.max(moved, d.Magnitude)
+				target.Position = UDim2.new(
+					startPos.X.Scale, startPos.X.Offset + d.X,
+					startPos.Y.Scale, startPos.Y.Offset + d.Y
+				)
+			end
+		end)
+	end
+
+	-- Every text uses these defaults: TextTransparency 0, ZIndex 2, white.
+	-- (None of them has a UIGradient, which would tint the text.)
+	local function label(parent, props)
+		local l = make("TextLabel", {
+			BackgroundTransparency = 1, TextColor3 = WHITE, TextTransparency = 0,
+			Font = Enum.Font.GothamMedium, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+			ZIndex = 2,
+		}, parent)
+		for k, v in pairs(props or {}) do l[k] = v end
+		return l
+	end
+
+	-- Dark inset text field with a silver outline that lights up on focus
+	local function newInput(parent, props, tr)
+		tr = tr or track
+		local box = make("TextBox", {
+			BackgroundColor3 = PANEL, BackgroundTransparency = 0, BorderSizePixel = 0,
+			TextColor3 = WHITE, TextTransparency = 0, PlaceholderColor3 = MUTED,
+			Font = Enum.Font.GothamMedium, TextSize = 13, ClearTextOnFocus = false, ZIndex = 2,
+		}, parent)
+		for k, v in pairs(props or {}) do box[k] = v end
+		round(box, 6)
+		local st = stroke(box, SILVER, 1.5, 0.6)
+		tr(box.Focused:Connect(function() tweenTo(st, TWEEN_FAST, { Transparency = 0 }) end))
+		tr(box.FocusLost:Connect(function() tweenTo(st, TWEEN_FAST, { Transparency = 0.6 }) end))
+		return box
+	end
+
+	----------------------------------------------------------------
+	-- 3D PIANO KEYS (the invisible-text fix)
+	-- v5 put a UIGradient on the TextButton itself. A UIGradient tints
+	-- everything the object draws, text included, so the white text took the
+	-- colour of the white-to-colour background and vanished. Here the button
+	-- is only a hit area plus a darker "lip"; the gradient sits on a separate
+	-- Face frame (ZIndex 1) and the text is its own TextLabel above it
+	-- (ZIndex 2, TextTransparency 0).
+	-- White keys use dark ink (white on white would be invisible again),
+	-- black / green / red keys use pure white text.
+	----------------------------------------------------------------
+	local KEY_STYLES = {
+		white = {
+			top = Color3.fromRGB(255, 255, 255), bottom = Color3.fromRGB(203, 206, 213),
+			lip = Color3.fromRGB(118, 120, 130), edge = Color3.fromRGB(122, 124, 134),
+			text = INK, gloss = 1,
+		},
+		black = {
+			top = Color3.fromRGB(76, 76, 82), bottom = Color3.fromRGB(14, 14, 16),
+			lip = Color3.fromRGB(0, 0, 0), edge = Color3.fromRGB(196, 198, 206),
+			text = WHITE, gloss = 0.86,
+		},
+		green = {
+			top = Color3.fromRGB(46, 190, 104), bottom = Color3.fromRGB(18, 110, 56),
+			lip = Color3.fromRGB(6, 58, 28), edge = Color3.fromRGB(190, 247, 210),
+			text = WHITE, gloss = 0.82,
+		},
+		red = {
+			top = Color3.fromRGB(226, 70, 70), bottom = Color3.fromRGB(150, 28, 36),
+			lip = Color3.fromRGB(80, 10, 16), edge = Color3.fromRGB(255, 206, 206),
+			text = WHITE, gloss = 0.82,
+		},
+	}
+	local buttonParts = setmetatable({}, { __mode = "k" })
+
+	-- opts: textSize, ink (text colour override for white keys), dice, track
+	local function newButton(parent, text, styleName, props, opts)
+		opts = opts or {}
+		local st = KEY_STYLES[styleName] or KEY_STYLES.white
+		local tr = opts.track or track
+		local size = opts.textSize or 12
+		local btn = make("TextButton", {
+			Text = "", AutoButtonColor = false, BorderSizePixel = 0,
+			BackgroundColor3 = st.lip, BackgroundTransparency = 0,
+		}, parent)
+		for k, v in pairs(props or {}) do btn[k] = v end
+		round(btn, 8)
+		local outline = stroke(btn, st.edge, 2, 0) -- UIStroke thickness 2: the key edge
+		local scale = make("UIScale", { Scale = 1 }, btn)
+
+		local face = make("Frame", {
+			Name = "Face", Size = UDim2.new(1, 0, 1, -4), BackgroundColor3 = WHITE,
+			BorderSizePixel = 0, ZIndex = 1,
+		}, btn)
+		round(face, 8)
+		local grad = make("UIGradient", { Color = ColorSequence.new(st.top, st.bottom), Rotation = 90 }, face)
+		local gloss = make("Frame", {
+			Name = "Gloss", Position = UDim2.new(0, 3, 0, 2), Size = UDim2.new(1, -6, 0.42, 0),
+			BackgroundColor3 = WHITE, BackgroundTransparency = st.gloss, BorderSizePixel = 0, ZIndex = 1,
+		}, face)
+		round(gloss, 6)
+
+		local restPos = UDim2.new(0, 4, 0, 0)
+		local lab = make("TextLabel", {
+			Name = "Label", BackgroundTransparency = 1, Position = restPos, Size = UDim2.new(1, -8, 1, -4),
+			Text = text, TextColor3 = opts.ink or st.text, TextTransparency = 0,
+			Font = Enum.Font.GothamBold, TextSize = size, TextScaled = true,
+			TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center,
+			ZIndex = 2,
+		}, btn)
+		make("UITextSizeConstraint", { MaxTextSize = size, MinTextSize = 7 }, lab)
+
+		if opts.dice then
+			-- a small die drawn with frames (no font needed): RANDOM key
+			restPos = UDim2.new(0, 28, 0, 0)
+			lab.Position = restPos
+			lab.Size = UDim2.new(1, -32, 1, -4)
+			local die = make("Frame", {
+				Name = "Die", Position = UDim2.new(0, 8, 0.5, -10), Size = UDim2.new(0, 18, 0, 18),
+				BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 2,
+			}, btn)
+			round(die, 4)
+			for _, p in ipairs({ { 0.2, 0.2 }, { 0.65, 0.2 }, { 0.425, 0.425 }, { 0.2, 0.65 }, { 0.65, 0.65 } }) do
+				local pip = make("Frame", {
+					Position = UDim2.new(p[1], 0, p[2], 0), Size = UDim2.new(0.15, 0, 0.15, 0),
+					BackgroundColor3 = INK, BorderSizePixel = 0, ZIndex = 3,
+				}, die)
+				round(pip, 3)
+			end
+		end
+
+		local parts = {
+			face = face, grad = grad, gloss = gloss, label = lab, outline = outline,
+			style = st, ink = opts.ink, restPos = restPos,
+		}
+		buttonParts[btn] = parts
+
+		local function lift()
+			tweenTo(face, TWEEN_FAST, { Position = UDim2.new(0, 0, 0, 0) })
+			tweenTo(lab, TWEEN_FAST, { Position = parts.restPos })
+		end
+		tr(btn.MouseEnter:Connect(function()
+			tweenTo(outline, TWEEN_FAST, { Color = WHITE })
+			tweenTo(scale, TWEEN_FAST, { Scale = 1.03 })
+		end))
+		tr(btn.MouseLeave:Connect(function()
+			tweenTo(outline, TWEEN_FAST, { Color = parts.style.edge })
+			tweenTo(scale, TWEEN_FAST, { Scale = 1 })
+			lift()
+		end))
+		tr(btn.MouseButton1Down:Connect(function()
+			-- the key goes down 2 px, like a real one
+			tweenTo(face, TWEEN_FAST, { Position = UDim2.new(0, 0, 0, 2) })
+			tweenTo(lab, TWEEN_FAST, { Position = UDim2.new(parts.restPos.X.Scale, parts.restPos.X.Offset, 0, 2) })
+		end))
+		tr(btn.MouseButton1Up:Connect(lift))
+		return btn
+	end
+
+	local function setButtonText(btn, text)
+		local p = buttonParts[btn]
+		if p then p.label.Text = text end
+	end
+
+	local function setButtonStyle(btn, styleName)
+		local p, st = buttonParts[btn], KEY_STYLES[styleName]
+		if not p or not st then return end
+		p.style = st
+		btn.BackgroundColor3 = st.lip
+		p.grad.Color = ColorSequence.new(st.top, st.bottom)
+		p.gloss.BackgroundTransparency = st.gloss
+		p.label.TextColor3 = p.ink or st.text
+		tweenTo(p.outline, TWEEN_FAST, { Color = st.edge })
+	end
+
+	----------------------------------------------------------------
+	-- WINDOWS: a CanvasGroup lets the whole window fade with one tween
+	----------------------------------------------------------------
+	local function createWindow(name, visible)
+		local group = make("CanvasGroup", {
+			Name = name, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 0),
+			Size = UDim2.new(0.62, 0, 0.94, 0), BackgroundColor3 = BG, BackgroundTransparency = 0.03,
+			BorderSizePixel = 0, Active = true, Visible = visible,
+			GroupTransparency = visible and 0 or 1,
+		}, gui)
+		round(group, 14)
+		make("UISizeConstraint", { MinSize = Vector2.new(340, 380), MaxSize = Vector2.new(500, 640) }, group)
+		silverStroke(group, 2)
+		-- glossy reflection across the top of the black lacquer
+		local sheen = make("Frame", {
+			Name = "Sheen", Size = UDim2.new(1, 0, 0, 130), BackgroundColor3 = WHITE,
+			BorderSizePixel = 0, ZIndex = 1,
+		}, group)
+		make("UIGradient", {
+			Rotation = 90,
+			Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 0.9), NumberSequenceKeypoint.new(1, 1),
+			}),
+		}, sheen)
+		local scale = make("UIScale", { Scale = visible and 1 or 0.94 }, group)
+		return { group = group, scale = scale, token = 0 }
+	end
+
+	local function openWindow(win)
+		win.token += 1
+		win.group.Visible = true
+		tweenTo(win.group, TWEEN_MED, { GroupTransparency = 0 })
+		tweenTo(win.scale, TWEEN_MED, { Scale = 1 })
+	end
+
+	local function closeWindow(win)
+		win.token += 1
+		local mine = win.token
+		local tw = tweenTo(win.group, TWEEN_FAST, { GroupTransparency = 1 })
+		tweenTo(win.scale, TWEEN_FAST, { Scale = 0.94 })
+		tw.Completed:Once(function(state)
+			if state == Enum.PlaybackState.Completed and win.token == mine and alive then
+				win.group.Visible = false
+			end
+		end)
+	end
+
+	-- reserve = pixels kept free on the right for the title bar buttons
+	local function windowTitleBar(win, title, reserve)
+		local bar = make("Frame", {
+			Name = "TitleBar", Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = Color3.fromRGB(8, 8, 9),
+			BackgroundTransparency = 0.15, BorderSizePixel = 0, Active = true, ZIndex = 2,
+		}, win.group)
+		label(bar, {
+			Name = "Title", Size = UDim2.new(1, -reserve, 1, 0), Position = UDim2.new(0, 14, 0, 0),
+			Text = title, Font = Enum.Font.GothamBlack, TextSize = 15,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+		make("Frame", {
+			Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = SILVER,
+			BackgroundTransparency = 0.65, BorderSizePixel = 0, ZIndex = 3,
+		}, bar)
+		return bar
+	end
+
+	----------------------------------------------------------------
+	-- Toast notifications (red for errors, amber for warnings)
+	----------------------------------------------------------------
+	local toastHolder = make("Frame", {
+		Name = "Toasts", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 14),
+		Size = UDim2.new(0.9, 0, 0, 220), BackgroundTransparency = 1, ZIndex = 50,
+	}, gui)
+	make("UISizeConstraint", { MaxSize = Vector2.new(400, 400) }, toastHolder)
+	make("UIListLayout", {
+		Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center,
+	}, toastHolder)
+
+	local toastOrder, toastList, lastToast = 0, {}, { text = "", at = 0 }
+	local TOAST_COLORS = {
+		error = { RED, Color3.fromRGB(58, 20, 30) },
+		warn = { AMBER, Color3.fromRGB(56, 42, 16) },
+		ok = { GREEN, Color3.fromRGB(14, 50, 38) },
+		info = { SILVER, Color3.fromRGB(34, 34, 38) },
+	}
+
+	toast = function(text, kind)
+		if not alive then return end
+		-- the same message twice within 1.5 s is shown once
+		local now = os.clock()
+		if text == lastToast.text and now - lastToast.at < 1.5 then return end
+		lastToast.text, lastToast.at = text, now
+		local colors = TOAST_COLORS[kind or "info"] or TOAST_COLORS.info
+		toastOrder += 1
+		-- keep at most 4 toasts on screen
+		while #toastList >= 4 do
+			local old = table.remove(toastList, 1)
+			if old.Parent then old:Destroy() end
+		end
+		local f = make("Frame", {
+			LayoutOrder = toastOrder, Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = colors[2],
+			BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 51,
+		}, toastHolder)
+		round(f, 10)
+		local st = stroke(f, colors[1], 2, 1)
+		local l = label(f, {
+			Size = UDim2.new(1, -20, 1, 0), Position = UDim2.new(0, 10, 0, 0), Text = text,
+			TextColor3 = WHITE, TextSize = 12, TextWrapped = true, TextTransparency = 1, ZIndex = 52,
+		})
+		toastList[#toastList + 1] = f
+
+		tweenTo(f, TWEEN_MED, { BackgroundTransparency = 0.05 })
+		tweenTo(st, TWEEN_MED, { Transparency = 0 })
+		tweenTo(l, TWEEN_MED, { TextTransparency = 0 })
+
+		task.delay(4, function()
+			if not alive or not f.Parent then return end
+			tweenTo(f, TWEEN_MED, { BackgroundTransparency = 1 })
+			tweenTo(st, TWEEN_MED, { Transparency = 1 })
+			local tw = tweenTo(l, TWEEN_MED, { TextTransparency = 1 })
+			tw.Completed:Once(function()
+				for i, v in ipairs(toastList) do
+					if v == f then
+						table.remove(toastList, i)
+						break
+					end
+				end
+				if f.Parent then f:Destroy() end
+			end)
+		end)
+	end
+
+	----------------------------------------------------------------
+	-- LIVE KEYBOARD: 36 white keys and their sharps light up while playing
+	----------------------------------------------------------------
+	local Viz = { white = {}, black = {}, base = {}, isBlack = {} }
+	do
+		local ON_WHITE = Color3.fromRGB(255, 200, 60)
+		local ON_BLACK = Color3.fromRGB(235, 150, 20)
+		local OFF_WHITE = Color3.fromRGB(238, 239, 243)
+		local OFF_BLACK = Color3.fromRGB(14, 14, 16)
+		local SHARP_AFTER = { [0] = true, [1] = true, [3] = true, [4] = true, [5] = true } -- C D F G A
+
+		function Viz.build(parent)
+			local N = #LOW_TO_HIGH
+			local frame = make("Frame", {
+				Name = "LiveKeyboard", Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.fromRGB(6, 6, 7),
+				BorderSizePixel = 0,
+			}, parent)
+			round(frame, 5)
+			stroke(frame, SILVER, 2, 0.35)
+			local inner = make("Frame", {
+				Position = UDim2.new(0, 3, 0, 3), Size = UDim2.new(1, -6, 1, -6), BackgroundTransparency = 1,
+			}, frame)
+			for i = 1, N do
+				local w = make("Frame", {
+					Position = UDim2.new((i - 1) / N, 0, 0, 0), Size = UDim2.new(1 / N, -1, 1, 0),
+					BackgroundColor3 = OFF_WHITE, BorderSizePixel = 0, ZIndex = 1,
+				}, inner)
+				round(w, 2)
+				Viz.white[i] = w
+				Viz.base[w] = OFF_WHITE
+			end
+			for i = 1, N - 1 do
+				if SHARP_AFTER[(i - 1) % 7] then
+					local b = make("Frame", {
+						Position = UDim2.new(i / N - 0.3 / N, 0, 0, 0), Size = UDim2.new(0.6 / N, 0, 0.62, 0),
+						BackgroundColor3 = OFF_BLACK, BorderSizePixel = 0, ZIndex = 2,
+					}, inner)
+					round(b, 2)
+					Viz.black[i] = b
+					Viz.base[b] = OFF_BLACK
+					Viz.isBlack[b] = true
+				end
+			end
+		end
+
+		-- key = the sheet character ("t", "T", "!"); down = pressed or released
+		function Viz.set(key, down)
+			local idx = pitchIndex[baseKey(key)]
+			if not idx then return end
+			local f = (needsShift(key) and Viz.black[idx]) or Viz.white[idx]
+			if not f then return end
+			if down then
+				f.BackgroundColor3 = Viz.isBlack[f] and ON_BLACK or ON_WHITE
+			else
+				f.BackgroundColor3 = Viz.base[f]
+			end
+		end
+
+		function Viz.clear()
+			for _, f in pairs(Viz.white) do f.BackgroundColor3 = Viz.base[f] end
+			for _, f in pairs(Viz.black) do f.BackgroundColor3 = Viz.base[f] end
+		end
+	end
+
+	----------------------------------------------------------------
+	-- MAIN WINDOW: every element carries a visible text label
+	----------------------------------------------------------------
+	local mainWin = createWindow("Main", true)
+	local mainFrame = mainWin.group
+	local topBar = windowTitleBar(mainWin, "PIANOBOT  v6", 190)
+
+	UI.webBtn = newButton(topBar, "WEB", "black", {
+		Size = UDim2.new(0, 50, 0, 26), Position = UDim2.new(1, -170, 0.5, -13),
+	}, { textSize = 11 })
+	UI.minBtn = newButton(topBar, "MIN", "black", {
+		Size = UDim2.new(0, 46, 0, 26), Position = UDim2.new(1, -114, 0.5, -13),
+	}, { textSize = 11 })
+	UI.closeBtn = newButton(topBar, "CLOSE", "red", {
+		Size = UDim2.new(0, 60, 0, 26), Position = UDim2.new(1, -62, 0.5, -13),
+	}, { textSize = 11 })
+
+	-- the key that stands in for the window while it is minimized
+	UI.floatBtn = newButton(gui, "PIANO", "black", {
+		Name = "Float", Position = UDim2.new(0, 20, 0.5, -20), Size = UDim2.new(0, 72, 0, 40),
+		Visible = false,
+	}, { textSize = 13 })
+
+	do
+		local body = make("ScrollingFrame", {
+			Name = "Body", Position = UDim2.new(0, 0, 0, 40), Size = UDim2.new(1, 0, 1, -40),
+			BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+			ScrollBarImageColor3 = SILVER, CanvasSize = UDim2.new(0, 0, 0, 0),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
+			ZIndex = 2,
+		}, mainFrame)
+		make("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+		make("UIPadding", {
+			PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 14),
+			PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 12),
+		}, body)
+
+		local order = 0
+		local function row(h)
+			order += 1
+			return make("Frame", {
+				LayoutOrder = order, Size = UDim2.new(1, 0, 0, h), BackgroundTransparency = 1,
+				BorderSizePixel = 0,
+			}, body)
+		end
+
+		-- LIVE KEYBOARD
+		do
+			local r = row(48)
+			label(r, {
+				Size = UDim2.new(1, 0, 0, 14), Text = "LIVE KEYBOARD  (keys light up while playing)",
+				TextSize = 10, TextColor3 = MUTED,
+			})
+			local holder = make("Frame", {
+				Position = UDim2.new(0, 0, 0, 18), Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
+			}, r)
+			Viz.build(holder)
+		end
+
+		-- PRESETS + RANDOM (the RANDOM key is 1.6 times as wide as a preset key)
+		do
+			local r = row(54)
+			label(r, {
+				Size = UDim2.new(1, 0, 0, 14), Text = "PRESETS  +  RANDOM SONG", TextSize = 10, TextColor3 = MUTED,
+			})
+			local holder = make("Frame", {
+				Position = UDim2.new(0, 0, 0, 18), Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1,
+			}, r)
+			local units = #Presets + 1.6
+			UI.presetChips = {}
+			for idx, preset in ipairs(Presets) do
+				UI.presetChips[idx] = newButton(holder, preset.name, "white", {
+					Position = UDim2.new((idx - 1) / units, 2, 0, 0), Size = UDim2.new(1 / units, -4, 1, 0),
+				}, { textSize = 11 })
+			end
+			UI.randomBtn = newButton(holder, "RANDOM", "black", {
+				Position = UDim2.new(#Presets / units, 2, 0, 0), Size = UDim2.new(1.6 / units, -4, 1, 0),
+			}, { textSize = 11, dice = true })
+		end
+
+		-- SHEET header: label + SAVE / LOAD LAST / CLEAR
+		do
+			local r = row(26)
+			label(r, {
+				Size = UDim2.new(0.3, 0, 1, 0), Text = "SHEET NOTES", Font = Enum.Font.GothamBold, TextSize = 12,
+			})
+			UI.saveBtn = newButton(r, "SAVE", "white", {
+				Position = UDim2.new(0.3, 2, 0, 0), Size = UDim2.new(0.18, -4, 1, 0),
+			}, { textSize = 11 })
+			UI.loadLastBtn = newButton(r, "LOAD LAST", "white", {
+				Position = UDim2.new(0.48, 2, 0, 0), Size = UDim2.new(0.3, -4, 1, 0),
+			}, { textSize = 11 })
+			UI.clearBtn = newButton(r, "CLEAR", "black", {
+				Position = UDim2.new(0.78, 2, 0, 0), Size = UDim2.new(0.22, -2, 1, 0),
+			}, { textSize = 11 })
+		end
+
+		-- SHEET box
+		do
+			local r = row(130)
+			UI.sheetBox = newInput(r, {
+				Size = UDim2.new(1, 0, 1, 0), Font = Enum.Font.Code, TextSize = 14, Text = "",
+				MultiLine = true, TextWrapped = true,
+				PlaceholderText = "Pick a preset, press WEB or RANDOM, or paste a sheet: t y [uo] p [as] d",
+				TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+			})
+			make("UIPadding", {
+				PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 6),
+			}, UI.sheetBox)
+		end
+
+		-- SHEET INFO (notes, chords, length)
+		do
+			local r = row(14)
+			UI.stats = label(r, {
+				Size = UDim2.new(1, 0, 1, 0), Text = "SHEET INFO:  empty", TextSize = 11, TextColor3 = MUTED,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			})
+		end
+
+		-- BPM + AUTO + JITTER
+		do
+			local r = row(48)
+			label(r, {
+				Size = UDim2.new(0.5, 0, 0, 14), Text = "BPM  (steps per minute)", TextSize = 10, TextColor3 = MUTED,
+			})
+			UI.bpmBox = newInput(r, {
+				Position = UDim2.new(0, 0, 0, 18), Size = UDim2.new(0.22, -4, 0, 28), Text = "120",
+				TextXAlignment = Enum.TextXAlignment.Center,
+			})
+			UI.autoBtn = newButton(r, "AUTO", "white", {
+				Position = UDim2.new(0.22, 0, 0, 18), Size = UDim2.new(0.2, -4, 0, 28),
+			}, { textSize = 12 })
+			label(r, {
+				Position = UDim2.new(0.5, 0, 0, 0), Size = UDim2.new(0.5, 0, 0, 14),
+				Text = "JITTER  (timing error, 0-50 ms)", TextSize = 10, TextColor3 = MUTED,
+			})
+			UI.jitterBox = newInput(r, {
+				Position = UDim2.new(0.5, 0, 0, 18), Size = UDim2.new(0.22, -4, 0, 28), Text = "12",
+				TextXAlignment = Enum.TextXAlignment.Center,
+			})
+		end
+
+		-- SPEED slider
+		do
+			local r = row(30)
+			UI.speedLabel = label(r, {
+				Size = UDim2.new(0.32, 0, 1, 0), Text = "SPEED  1.00x", Font = Enum.Font.GothamBold, TextSize = 12,
+			})
+			UI.sliderHolder = make("Frame", {
+				Position = UDim2.new(0.34, 0, 0, 0), Size = UDim2.new(0.66, 0, 1, 0),
+				BackgroundTransparency = 1, Active = true,
+			}, r)
+			UI.sliderTrack = make("Frame", {
+				Position = UDim2.new(0, 8, 0.5, -4), Size = UDim2.new(1, -16, 0, 8),
+				BackgroundColor3 = PANEL, BorderSizePixel = 0,
+			}, UI.sliderHolder)
+			round(UI.sliderTrack, 4)
+			stroke(UI.sliderTrack, SILVER, 1, 0.5)
+			UI.sliderFill = make("Frame", {
+				Size = UDim2.new(1 / 3, 0, 1, 0), BackgroundColor3 = WHITE, BorderSizePixel = 0,
+			}, UI.sliderTrack)
+			round(UI.sliderFill, 4)
+			make("UIGradient", {
+				Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(168, 172, 182)),
+			}, UI.sliderFill)
+			UI.knob = make("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1 / 3, 0, 0.5, 0),
+				Size = UDim2.new(0, 18, 0, 18), BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 2,
+			}, UI.sliderTrack)
+			round(UI.knob, 9)
+			stroke(UI.knob, INK, 2, 0)
+		end
+
+		-- HUMAN MODE toggle
+		do
+			local r = row(34)
+			UI.humanBtn = newButton(r, "[ HUMAN MODE: OFF ]", "black", {
+				Size = UDim2.new(1, 0, 1, 0),
+			}, { textSize = 13 })
+		end
+
+		-- TIME (smart ETA)
+		do
+			local r = row(18)
+			UI.timer = label(r, {
+				Size = UDim2.new(1, 0, 1, 0), Text = "TIME  0:00 / 0:00", Font = Enum.Font.GothamBold,
+				TextSize = 12,
+			})
+		end
+
+		-- PROGRESS (click the bar to seek)
+		do
+			local r = row(24)
+			label(r, {
+				Size = UDim2.new(0.24, 0, 1, 0), Text = "PROGRESS", Font = Enum.Font.GothamBold, TextSize = 11,
+			})
+			UI.progressTrack = make("TextButton", {
+				Text = "", AutoButtonColor = false, Position = UDim2.new(0.25, 0, 0.5, -6),
+				Size = UDim2.new(0.62, 0, 0, 12), BackgroundColor3 = PANEL, BorderSizePixel = 0,
+			}, r)
+			round(UI.progressTrack, 5)
+			stroke(UI.progressTrack, SILVER, 1, 0.5)
+			UI.progressFill = make("Frame", {
+				Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = WHITE, BorderSizePixel = 0,
+			}, UI.progressTrack)
+			round(UI.progressFill, 5)
+			make("UIGradient", {
+				Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(160, 164, 174)),
+			}, UI.progressFill)
+			UI.progressPct = label(r, {
+				Position = UDim2.new(0.88, 0, 0, 0), Size = UDim2.new(0.12, 0, 1, 0), Text = "0%",
+				Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right,
+			})
+		end
+
+		-- PLAY / PAUSE / STOP (white keys, dark coloured ink)
+		do
+			local r = row(38)
+			UI.playBtn = newButton(r, "PLAY [F1]", "white", {
+				Position = UDim2.new(0, 0, 0, 0), Size = UDim2.new(1 / 3, -4, 1, 0),
+			}, { textSize = 13, ink = Color3.fromRGB(8, 96, 56) })
+			UI.pauseBtn = newButton(r, "PAUSE [F2]", "white", {
+				Position = UDim2.new(1 / 3, 2, 0, 0), Size = UDim2.new(1 / 3, -4, 1, 0),
+			}, { textSize = 13, ink = Color3.fromRGB(150, 70, 8) })
+			UI.stopBtn = newButton(r, "STOP [F3]", "white", {
+				Position = UDim2.new(2 / 3, 4, 0, 0), Size = UDim2.new(1 / 3, -4, 1, 0),
+			}, { textSize = 13, ink = Color3.fromRGB(160, 24, 36) })
+		end
+
+		-- STATUS
+		do
+			local r = row(20)
+			UI.status = label(r, {
+				Size = UDim2.new(1, 0, 1, 0), Text = "STATUS:  Ready", TextSize = 12,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			})
+		end
+	end
+
+	----------------------------------------------------------------
+	-- SPEED, SMART TIMER, DURATION, AUTO SPEED
+	----------------------------------------------------------------
+	-- Elapsed / total time. While playing it uses the real elapsed time plus
+	-- the remaining song time at the CURRENT speed, so moving the slider
+	-- changes the total instantly (the smart ETA of v5).
+	local function refreshTimer()
+		local e = S.engine
+		if e and e.state ~= "idle" then
+			local remaining = math.max(0, (e.total - e.songTime) / e.speed)
+			local elapsed = e.realElapsed
+			UI.timer.Text = ("TIME  %s / %s   (left %s)"):format(
+				formatTime(elapsed), formatTime(elapsed + remaining), formatTime(remaining)
+			)
+		else
+			UI.timer.Text = ("TIME  0:00 / %s"):format(formatTime(S.baseSeconds / S.speed))
+		end
+	end
+
+	-- auto = true when the script (not the user) moves the slider
+	local function setSpeed(sp, animate, auto)
+		sp = math.clamp(math.floor(sp * 20 + 0.5) / 20, 0.5, 2)
+		if not auto then S.autoLowered = false end -- the user took over
+		S.speed = sp
+		local r = (sp - 0.5) / 1.5
+		if animate then
+			tweenTo(UI.sliderFill, TWEEN_MED, { Size = UDim2.new(r, 0, 1, 0) })
+			tweenTo(UI.knob, TWEEN_MED, { Position = UDim2.new(r, 0, 0.5, 0) })
+		else
+			UI.sliderFill.Size = UDim2.new(r, 0, 1, 0)
+			UI.knob.Position = UDim2.new(r, 0, 0.5, 0)
+		end
+		UI.speedLabel.Text = ("SPEED  %.2fx"):format(sp)
+		if S.engine then S.engine:setSpeed(sp) end
+		refreshTimer() -- the ETA follows the slider
+	end
+
+	do
+		local sliding = false
+		local function setSpeedFromX(x)
+			local tr = UI.sliderTrack
+			local rel = (x - tr.AbsolutePosition.X) / math.max(tr.AbsoluteSize.X, 1)
+			setSpeed(0.5 + math.clamp(rel, 0, 1) * 1.5, false, false)
+		end
+		track(UI.sliderHolder.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.Touch then
+				sliding = true
+				setSpeedFromX(input.Position.X)
+				local changed
+				changed = input.Changed:Connect(function()
+					if input.UserInputState == Enum.UserInputState.End then
+						sliding = false
+						changed:Disconnect()
+					end
+				end)
+			end
+		end))
+		onMove(function(input)
+			if sliding then setSpeedFromX(input.Position.X) end
+		end)
+	end
+
+	-- Duration of the sheet in the box (re-parsed with a short delay)
+	local function recomputeDuration()
+		local bpm = tonumber(UI.bpmBox.Text)
+		local sheet = UI.sheetBox.Text
+		if not bpm or bpm <= 0 or bpm > 3000 or sheet:find("^%s*$") then
+			S.baseSeconds = 0
+			UI.stats.Text = "SHEET INFO:  empty"
+		else
+			local ok, events, total = pcall(Parser.parse, sheet, bpm)
+			S.baseSeconds = (ok and total) or 0
+			if ok then
+				local info = analyzeSheet(sheet)
+				UI.stats.Text = ("SHEET INFO:  %d notes | %d chords | %s at 1.0x"):format(
+					#events, info.chords, formatTime(S.baseSeconds)
+				)
+			else
+				UI.stats.Text = "SHEET INFO:  could not read this sheet"
+			end
+		end
+		refreshTimer()
+	end
+
+	do
+		local durationToken = 0
+		local function scheduleDuration()
+			durationToken += 1
+			local mine = durationToken
+			task.delay(0.4, function()
+				if alive and mine == durationToken then pcall(recomputeDuration) end
+			end)
+		end
+		track(UI.sheetBox:GetPropertyChangedSignal("Text"):Connect(scheduleDuration))
+		track(UI.bpmBox:GetPropertyChangedSignal("Text"):Connect(scheduleDuration))
+	end
+
+	-- Above 400 steps per minute inputs start to drop, so slow down to 0.9x.
+	-- v6: never raises a speed the user set lower, and gives the old speed
+	-- back when the next song is not fast.
+	local function applyAutoSpeed(spm)
+		if spm > 400 then
+			if S.speed > 0.9 then
+				if not S.autoLowered then S.userSpeed = S.speed end
+				S.autoLowered = true
+				setSpeed(0.9, true, true)
+				toast(("BPM %d is high: speed set to 0.9x to prevent input drops"):format(spm), "warn")
+			end
+		elseif S.autoLowered then
+			S.autoLowered = false
+			setSpeed(S.userSpeed, true, true)
+			toast(("Speed back to %.2fx"):format(S.userSpeed), "info")
+		end
+	end
+
+	-- A focused TextBox would receive the simulated key presses (the sheet
+	-- text got typed into during playback). Release focus before every PLAY.
+	local function releaseAllFocus()
+		for _, box in ipairs({ UI.sheetBox, UI.bpmBox, UI.jitterBox, UI.searchBox }) do
+			pcall(function() box:ReleaseFocus() end)
+		end
+	end
+
+	----------------------------------------------------------------
+	-- HUMAN MODE toggle: [ HUMAN MODE: OFF ] -> [ HUMAN MODE: ON ] (green)
+	----------------------------------------------------------------
+	local function paintHuman()
+		setButtonStyle(UI.humanBtn, S.human and "green" or "black")
+		setButtonText(UI.humanBtn, S.human and "[ HUMAN MODE: ON ]" or "[ HUMAN MODE: OFF ]")
+	end
+	S.human = Store.prefs.human == true
+	paintHuman()
+	track(UI.humanBtn.Activated:Connect(safe(function()
+		S.human = not S.human
+		paintHuman()
+		if S.engine then S.engine:setHumanMode(S.human) end -- the flag in the Engine
+		Store.prefs.human = S.human
+		Store.flush()
+		if S.human then
+			toast("HUMAN MODE ON: groove, dynamics, fatigue, grace notes, rare stumbles, pedal", "ok")
+		else
+			toast("HUMAN MODE OFF: absolute precision (v5 timing)", "info")
+		end
+		if S.engine and S.engine.state ~= "idle" then
+			toast("The new mode applies from the next PLAY", "warn")
+		end
+	end)))
+
+	-- Jitter is remembered between sessions
+	if tonumber(Store.prefs.jitter) then UI.jitterBox.Text = tostring(Store.prefs.jitter) end
+	track(UI.jitterBox.FocusLost:Connect(function()
+		local j = tonumber(UI.jitterBox.Text)
+		if j and j >= 0 and j <= 50 then
+			Store.prefs.jitter = j
+			Store.flush()
+		end
+	end))
+
+	----------------------------------------------------------------
+	-- PRESETS, SAVE / LOAD LAST, CLEAR
+	----------------------------------------------------------------
+	-- Preset keys fill the sheet box and BPM box; both stay editable
+	for idx, chip in ipairs(UI.presetChips) do
+		local preset = Presets[idx]
+		track(chip.Activated:Connect(safe(function()
+			UI.sheetBox.Text = preset.sheet
+			UI.bpmBox.Text = tostring(preset.bpm)
+			S.title = preset.full
+			setStatus("Loaded preset: " .. preset.full, WHITE)
+			applyAutoSpeed(preset.bpm)
+		end)))
+	end
+
+	do
+		local historyPos, historyAt = 0, 0
+
+		track(UI.saveBtn.Activated:Connect(safe(function()
+			local text = UI.sheetBox.Text
+			if text:find("^%s*$") then
+				toast("Nothing to save: the sheet box is empty", "warn")
+				return
+			end
+			Store.push(S.title, tonumber(UI.bpmBox.Text) or 120, text)
+			historyPos = 0
+			local where = Store.persistent and "file" or "this session only"
+			setStatus(("Saved '%s' (%s, %d in history)"):format(S.title, where, #Store.items), GREEN)
+			toast("Saved: " .. S.title, "ok")
+		end)))
+
+		-- First press loads the newest save; pressing again within 8 s steps back
+		track(UI.loadLastBtn.Activated:Connect(safe(function()
+			local n = #Store.items
+			if n == 0 then
+				toast("History is empty: press SAVE first (PLAY also saves)", "warn")
+				return
+			end
+			local now = os.clock()
+			if now - historyAt > 8 then historyPos = 0 end
+			historyAt = now
+			historyPos = historyPos % n + 1
+			local item = Store.items[historyPos]
+			UI.sheetBox.Text = ""
+			UI.sheetBox.Text = item.sheet
+			UI.bpmBox.Text = tostring(item.bpm or 120)
+			S.title = item.title or "Custom sheet"
+			recomputeDuration()
+			setStatus(("History %d/%d: %s (press again for an older one)"):format(
+				historyPos, n, S.title), GREEN)
+			applyAutoSpeed(tonumber(item.bpm) or 120)
+		end)))
+	end
+
+	track(UI.clearBtn.Activated:Connect(safe(function()
+		UI.sheetBox.Text = ""
+		S.title = "Custom sheet"
+		setStatus("Cleared", MUTED)
+	end)))
+
+	-- Click the progress bar to jump (v6)
+	track(UI.progressTrack.InputBegan:Connect(safe(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			local e = S.engine
+			if not e or e.state == "idle" then return end
+			local tr = UI.progressTrack
+			local rel = math.clamp((input.Position.X - tr.AbsolutePosition.X) / math.max(tr.AbsoluteSize.X, 1), 0, 1)
+			e:seek(rel)
+			Viz.clear()
+			UI.progressFill.Size = UDim2.new(rel, 0, 1, 0)
+			UI.progressPct.Text = ("%d%%"):format(math.floor(rel * 100 + 0.5))
+			refreshTimer()
+			setStatus(("Jumped to %d%%"):format(math.floor(rel * 100 + 0.5)), WHITE)
+		end
+	end)))
+
+	----------------------------------------------------------------
+	-- BROWSER WINDOW: website-style song cards
+	-- cover art | title, author, difficulty badge | BPM and a green LOAD key
+	-- plus search, LEVEL filter, SORT, SHOW MORE and a RANDOM (dice) key
+	----------------------------------------------------------------
+	local browserWin = createWindow("Browser", false)
+	local browser = browserWin.group
+	local browserTop = windowTitleBar(browserWin, "SHEET BROWSER", 176)
+	local showBrowser, showMain -- used by the main window keys
+
+	do
+		UI.verBtn = newButton(browserTop, "VER: ADV", "black", {
+			Size = UDim2.new(0, 84, 0, 26), Position = UDim2.new(1, -150, 0.5, -13),
+		}, { textSize = 11 })
+		UI.backBtn = newButton(browserTop, "BACK", "white", {
+			Size = UDim2.new(0, 56, 0, 26), Position = UDim2.new(1, -62, 0.5, -13),
+		}, { textSize = 11 })
+
+		-- row 1: SEARCH [box] [RELOAD]
+		label(browser, {
+			Position = UDim2.new(0, 12, 0, 46), Size = UDim2.new(0, 52, 0, 28), Text = "SEARCH",
+			Font = Enum.Font.GothamBold, TextSize = 11,
+		})
+		UI.searchBox = newInput(browser, {
+			Position = UDim2.new(0, 66, 0, 46), Size = UDim2.new(1, -164, 0, 28),
+			PlaceholderText = "title or author...", Text = "", TextXAlignment = Enum.TextXAlignment.Left,
+		})
+		make("UIPadding", { PaddingLeft = UDim.new(0, 8) }, UI.searchBox)
+		UI.reloadBtn = newButton(browser, "RELOAD", "white", {
+			Position = UDim2.new(1, -92, 0, 46), Size = UDim2.new(0, 82, 0, 28),
+		}, { textSize = 11 })
+
+		-- row 2: LEVEL filter | SORT | RANDOM (dice)
+		local filterRow = make("Frame", {
+			Position = UDim2.new(0, 10, 0, 80), Size = UDim2.new(1, -20, 0, 30), BackgroundTransparency = 1,
+		}, browser)
+		UI.levelBtn = newButton(filterRow, "LEVEL: ALL", "white", {
+			Position = UDim2.new(0, 0, 0, 0), Size = UDim2.new(0.34, -3, 1, 0),
+		}, { textSize = 11 })
+		UI.sortBtn = newButton(filterRow, "SORT: SITE", "white", {
+			Position = UDim2.new(0.34, 1, 0, 0), Size = UDim2.new(0.3, -3, 1, 0),
+		}, { textSize = 11 })
+		UI.randomBtn2 = newButton(filterRow, "RANDOM", "black", {
+			Position = UDim2.new(0.64, 3, 0, 0), Size = UDim2.new(0.36, -3, 1, 0),
+		}, { textSize = 12, dice = true })
+
+		-- row 3: status line
+		UI.browserStatus = label(browser, {
+			Position = UDim2.new(0, 12, 0, 114), Size = UDim2.new(1, -24, 0, 16),
+			Text = "Press RELOAD to load the song list", TextSize = 11,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+
+		-- the list of cards
+		UI.songList = make("ScrollingFrame", {
+			Name = "Songs", Position = UDim2.new(0, 10, 0, 134), Size = UDim2.new(1, -20, 1, -144),
+			BackgroundColor3 = PANEL, BackgroundTransparency = 0.4, BorderSizePixel = 0,
+			ScrollBarThickness = 4, ScrollBarImageColor3 = SILVER, CanvasSize = UDim2.new(0, 0, 0, 0),
+			AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y,
+		}, browser)
+		round(UI.songList, 8)
+		make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, UI.songList)
+		make("UIPadding", {
+			PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 8),
+			PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 6),
+		}, UI.songList)
+		-- one footer key that stays in the list (its LayoutOrder keeps it last)
+		UI.moreBtn = newButton(UI.songList, "SHOW MORE", "white", {
+			Name = "More", LayoutOrder = 1000000, Size = UDim2.new(1, 0, 0, 34), Visible = false,
+		}, { textSize = 12 })
+
+		-- loading screen over the list
+		UI.loadingOverlay = make("Frame", {
+			Position = UDim2.new(0, 10, 0, 134), Size = UDim2.new(1, -20, 1, -144),
+			BackgroundColor3 = BG, BackgroundTransparency = 1, BorderSizePixel = 0,
+			Visible = false, ZIndex = 20,
+		}, browser)
+		round(UI.loadingOverlay, 8)
+		UI.loadingText = label(UI.loadingOverlay, {
+			Position = UDim2.new(0, 0, 0.5, -30), Size = UDim2.new(1, 0, 0, 34), Text = "Loading...",
+			Font = Enum.Font.GothamBlack, TextSize = 24, TextXAlignment = Enum.TextXAlignment.Center,
+			TextTransparency = 1, ZIndex = 21,
+		})
+		UI.loadingStage = label(UI.loadingOverlay, {
+			Position = UDim2.new(0, 10, 0.5, 8), Size = UDim2.new(1, -20, 0, 36), Text = "",
+			TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true, TextTransparency = 1, ZIndex = 21,
+		})
+
+		-- state of the browser
+		local B = {
+			songs = {}, view = {}, cards = {}, level = 1, sort = 1, shown = 0, page = 1,
+			siteTotal = nil, exhausted = false, listLoading = false, songLoading = false,
+			version = 1, lastRandom = nil, coverNoticed = false,
+		}
+		local PAGE_SIZE, ROW_H = 40, 78
+		local LEVEL_MODES = { "ALL", "EASY", "INTER", "ADV" }
+		local LEVEL_NAMES = { [2] = "Easy", [3] = "Intermediate", [4] = "Advanced" }
+		local SORT_MODES = { "SITE", "A-Z", "BPM" }
+		local DIFF_COLORS = {
+			Easy = Color3.fromRGB(74, 222, 128),
+			Intermediate = Color3.fromRGB(250, 204, 21),
+			Advanced = Color3.fromRGB(239, 68, 68),
+		}
+		local DIFF_LABELS = { Easy = "EASY", Intermediate = "INTERMEDIATE", Advanced = "ADVANCED" }
+
+		----------------------------------------------------------------
+		-- loader + status
+		----------------------------------------------------------------
+		local loader = { active = false, token = 0 }
+		local function startLoader(stage)
+			loader.token += 1
+			local mine = loader.token
+			loader.active = true
+			UI.loadingStage.Text = stage or ""
+			UI.loadingOverlay.Visible = true
+			tweenTo(UI.loadingOverlay, TWEEN_FAST, { BackgroundTransparency = 0.2 })
+			tweenTo(UI.loadingText, TWEEN_FAST, { TextTransparency = 0 })
+			tweenTo(UI.loadingStage, TWEEN_FAST, { TextTransparency = 0 })
+			task.spawn(function()
+				local frames = { "Loading...", "Loading.", "Loading.." }
+				local i = 0
+				while alive and loader.active and loader.token == mine do
+					i = i % #frames + 1
+					UI.loadingText.Text = frames[i]
+					task.wait(0.35)
+				end
+			end)
+		end
+		local function stopLoader()
+			loader.active = false
+			loader.token += 1
+			local mine = loader.token
+			tweenTo(UI.loadingText, TWEEN_FAST, { TextTransparency = 1 })
+			tweenTo(UI.loadingStage, TWEEN_FAST, { TextTransparency = 1 })
+			local tw = tweenTo(UI.loadingOverlay, TWEEN_FAST, { BackgroundTransparency = 1 })
+			tw.Completed:Once(function()
+				if alive and loader.token == mine then UI.loadingOverlay.Visible = false end
+			end)
+		end
+
+		local function setBrowserStatus(text, color)
+			UI.browserStatus.Text = text
+			UI.browserStatus.TextColor3 = color or WHITE
+		end
+
+		-- One message for the browser status, the main status bar and the loader
+		local function report(text, color)
+			setBrowserStatus(text, color)
+			setStatus(text, color)
+			if loader.active then UI.loadingStage.Text = text end
+		end
+
+		----------------------------------------------------------------
+		-- cards
+		----------------------------------------------------------------
+		local function songDifficulty(song)
+			if song.difficulty then return song.difficulty, false end
+			local guess = Web.estimateDifficulty(song.bpm)
+			return guess, guess ~= nil
+		end
+
+		-- Green / yellow / red badge; "~" marks a guess made from the BPM
+		local function paintBadge(card)
+			local d, guessed = songDifficulty(card.song)
+			if d then
+				local color = DIFF_COLORS[d]
+				card.badge.BackgroundColor3 = color
+				card.badgeLabel.Text = (guessed and "~" or "") .. DIFF_LABELS[d]
+				card.badgeLabel.TextColor3 = readableOn(color)
+			else
+				card.badge.BackgroundColor3 = Color3.fromRGB(70, 70, 76)
+				card.badgeLabel.Text = "UNKNOWN"
+				card.badgeLabel.TextColor3 = WHITE
+			end
+		end
+
+		local loadSong -- defined below
+
+		local function buildCard(song, order)
+			local frame = make("Frame", {
+				Name = "Card", LayoutOrder = order, Size = UDim2.new(1, 0, 0, ROW_H),
+				BackgroundColor3 = CARD, BorderSizePixel = 0,
+			}, UI.songList)
+			round(frame, 10)
+			local edge = stroke(frame, SILVER, 1, 0.7)
+			local shine = make("Frame", {
+				Size = UDim2.new(1, 0, 0.45, 0), BackgroundColor3 = WHITE, BackgroundTransparency = 0.95,
+				BorderSizePixel = 0, ZIndex = 1,
+			}, frame)
+			round(shine, 10)
+
+			-- left: cover art (a "NO COVER" label shows until the picture arrives)
+			local cover = make("ImageLabel", {
+				Name = "Cover", Position = UDim2.new(0, 8, 0.5, -32), Size = UDim2.new(0, 64, 0, 64),
+				BackgroundColor3 = Color3.fromRGB(40, 40, 44), BorderSizePixel = 0, Image = "",
+				ImageTransparency = 1, ScaleType = Enum.ScaleType.Crop, ZIndex = 2,
+			}, frame)
+			round(cover, 8)
+			stroke(cover, SILVER, 1, 0.6)
+			local placeholder = label(cover, {
+				Size = UDim2.new(1, 0, 1, 0), Text = "NO\nCOVER", TextSize = 10, TextColor3 = MUTED,
+				Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 3,
+			})
+
+			-- middle: title (bold white), author (gray), difficulty badge
+			label(frame, {
+				Position = UDim2.new(0, 80, 0, 8), Size = UDim2.new(1, -172, 0, 18), Text = song.title,
+				Font = Enum.Font.GothamBold, TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd,
+			})
+			label(frame, {
+				Position = UDim2.new(0, 80, 0, 28), Size = UDim2.new(1, -172, 0, 16),
+				Text = song.author or "Virtual Piano sheet", TextSize = 12, TextColor3 = MUTED,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+			})
+			local badge = make("Frame", {
+				Position = UDim2.new(0, 80, 0, 50), Size = UDim2.new(0, 100, 0, 18),
+				BackgroundColor3 = MUTED, BorderSizePixel = 0, ZIndex = 2,
+			}, frame)
+			round(badge, 9)
+			local badgeLabel = label(badge, {
+				Size = UDim2.new(1, -8, 1, 0), Position = UDim2.new(0, 4, 0, 0), Text = "UNKNOWN",
+				Font = Enum.Font.GothamBold, TextSize = 10, TextScaled = true, TextColor3 = INK,
+				TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 3,
+			})
+			make("UITextSizeConstraint", { MaxTextSize = 10, MinTextSize = 6 }, badgeLabel)
+
+			-- right: BPM and the green LOAD key
+			local bpmLabel = label(frame, {
+				Position = UDim2.new(1, -88, 0, 10), Size = UDim2.new(0, 80, 0, 16),
+				Text = song.bpm and ("%d BPM"):format(song.bpm) or "-- BPM", Font = Enum.Font.GothamBold,
+				TextSize = 12, TextXAlignment = Enum.TextXAlignment.Right,
+			})
+			local loadBtn = newButton(frame, "LOAD", "green", {
+				Position = UDim2.new(1, -84, 1, -40), Size = UDim2.new(0, 76, 0, 30),
+			}, { textSize = 13, track = trackRow })
+
+			trackRow(loadBtn.Activated:Connect(safe(function() loadSong(song) end)))
+			trackRow(frame.MouseEnter:Connect(function() tweenTo(edge, TWEEN_FAST, { Transparency = 0.2 }) end))
+			trackRow(frame.MouseLeave:Connect(function() tweenTo(edge, TWEEN_FAST, { Transparency = 0.7 }) end))
+
+			local card = {
+				frame = frame, cover = cover, placeholder = placeholder, badge = badge,
+				badgeLabel = badgeLabel, bpmLabel = bpmLabel, song = song,
+			}
+			paintBadge(card)
+			return card
+		end
+
+		local function clearCards()
+			clearRowConns()
+			for _, c in ipairs(B.cards) do
+				if c.frame then c.frame:Destroy() end
+			end
+			B.cards = {}
+		end
+
+		-- Lazy cover loading: only the cards on screen (plus a margin) ask for a picture
+		local function requestCovers()
+			if not alive then return end
+			local list = UI.songList
+			local top = list.AbsolutePosition.Y - 160
+			local bottom = list.AbsolutePosition.Y + math.max(list.AbsoluteSize.Y, 320) + 160
+			for _, c in ipairs(B.cards) do
+				if not c.requested and c.frame.Parent then
+					local y = c.frame.AbsolutePosition.Y
+					if y + ROW_H >= top and y <= bottom then
+						c.requested = true
+						Images.fetch(c.song.cover, function(asset)
+							if not alive or not c.frame.Parent then return end
+							if asset then
+								c.cover.Image = asset
+								c.placeholder.Visible = false
+								tweenTo(c.cover, TWEEN_MED, { ImageTransparency = 0 })
+							end
+						end)
+					end
+				end
+			end
+		end
+
+		-- Filter + sort. Returns the songs in the order the cards are shown.
+		local function computeView()
+			local q = UI.searchBox.Text:lower()
+			local want = LEVEL_NAMES[B.level]
+			local out = {}
+			for _, s in ipairs(B.songs) do
+				local ok = q == "" or s.title:lower():find(q, 1, true) ~= nil
+					or (s.author ~= nil and s.author:lower():find(q, 1, true) ~= nil)
+				if ok and want then
+					local d = songDifficulty(s)
+					ok = (s.levels ~= nil and s.levels[want] == true) or d == want
+				end
+				if ok then out[#out + 1] = s end
+			end
+			if B.sort == 2 then
+				table.sort(out, function(a, b)
+					local x, y = a.title:lower(), b.title:lower()
+					if x ~= y then return x < y end
+					return (a.order or 0) < (b.order or 0)
+				end)
+			elseif B.sort == 3 then
+				table.sort(out, function(a, b)
+					local x, y = a.bpm or math.huge, b.bpm or math.huge
+					if x ~= y then return x < y end
+					return (a.order or 0) < (b.order or 0)
+				end)
+			end
+			return out
+		end
+
+		-- append = true adds the next cards only; false rebuilds from the top
+		local function renderSongs(append, shownOverride)
+			local view = computeView()
+			B.view = view
+			if not append then
+				clearCards()
+				B.shown = shownOverride or PAGE_SIZE
+			end
+			local last = math.min(#view, B.shown)
+			for i = #B.cards + 1, last do
+				B.cards[i] = buildCard(view[i], i)
+			end
+
+			local left = #view - last
+			if left > 0 then
+				setButtonText(UI.moreBtn, ("SHOW MORE  (%d left)"):format(left))
+				UI.moreBtn.Visible = true
+			elseif not B.exhausted and B.siteTotal and #B.songs < B.siteTotal then
+				setButtonText(UI.moreBtn, "LOAD MORE FROM SITE")
+				UI.moreBtn.Visible = true
+			else
+				UI.moreBtn.Visible = false
+			end
+			if #B.songs > 0 then
+				setBrowserStatus(("%d songs | %d match | showing %d"):format(#B.songs, #view, last), WHITE)
+			end
+			task.defer(requestCovers)
+		end
+
+		----------------------------------------------------------------
+		-- song list download, levels, paging
+		----------------------------------------------------------------
+		-- Reads the site's difficulty filters once so every card gets a real badge
+		local function enrichInBackground()
+			local unknown = 0
+			for _, s in ipairs(B.songs) do
+				if not s.difficulty then unknown += 1 end
+			end
+			if unknown < #B.songs * 0.5 then return end -- the cards already carry levels
+			Web.async(function()
+				local ok, done = pcall(Web.enrichLevels, B.songs, function(text, color)
+					if alive then setBrowserStatus(text, color) end
+				end)
+				if not alive then return end
+				if ok and done then
+					for _, c in ipairs(B.cards) do paintBadge(c) end
+					if B.level ~= 1 then renderSongs(false) end
+					setBrowserStatus(("%d songs | levels loaded"):format(#B.songs), GREEN)
+				else
+					setBrowserStatus(("%d songs | levels guessed from BPM (~)"):format(#B.songs), MUTED)
+				end
+			end)
+		end
+
+		local function loadSongList(onDone)
+			if B.listLoading then return end
+			B.listLoading = true
+			startLoader("Downloading song list")
+			Web.async(function()
+				local loaded = false
+				local ok, err = pcall(function()
+					local body, why = Web.fetchUrl(Web.WEB.listUrl)
+					if not body then
+						setBrowserStatus("Network error", RED)
+						toast("Could not download the song list: " .. tostring(why), "error")
+						return
+					end
+					local found, total = Web.parseSongList(body)
+					if #found == 0 then
+						setBrowserStatus("No songs found", RED)
+						toast("No songs found: the site layout may have changed", "error")
+						return
+					end
+					B.songs, B.siteTotal, B.page, B.exhausted = found, total, 1, false
+					loaded = true
+					renderSongs(false)
+				end)
+				B.listLoading = false
+				stopLoader()
+				if not ok then toast("Error: " .. tostring(err), "error") end
+				if loaded and alive then
+					enrichInBackground()
+					if onDone then
+						local okDone, errDone = pcall(onDone)
+						if not okDone then toast("Error: " .. tostring(errDone), "error") end
+					end
+				end
+			end)
+		end
+
+		-- SHOW MORE: first reveal the cards we already have, then ask the site for page N+1
+		local function showMore()
+			if B.shown < #B.view then
+				B.shown += PAGE_SIZE
+				renderSongs(true)
+				return
+			end
+			if B.exhausted or B.listLoading then return end
+			B.listLoading = true
+			setBrowserStatus("Asking the site for more songs...", AMBER)
+			Web.async(function()
+				local added = 0
+				pcall(function()
+					local body = Web.fetchUrl(Web.WEB.listUrl .. "?page=" .. (B.page + 1))
+					if body then
+						local found = Web.parseSongList(body)
+						local known = {}
+						for _, s in ipairs(B.songs) do known[Web.songSlug(s)] = true end
+						for _, s in ipairs(found) do
+							if not known[Web.songSlug(s)] then
+								s.order = #B.songs + 1
+								B.songs[#B.songs + 1] = s
+								added += 1
+							end
+						end
+					end
+				end)
+				B.listLoading = false
+				if not alive then return end
+				if added > 0 then
+					B.page += 1
+					renderSongs(false, B.shown + PAGE_SIZE)
+					toast(("%d more songs loaded"):format(added), "ok")
+				else
+					B.exhausted = true
+					renderSongs(true)
+					toast("The site has no more pages to load", "info")
+				end
+			end)
+		end
+
+		----------------------------------------------------------------
+		-- LOAD: fetch page -> 4 tiers -> analyze BPM -> fill the main window
+		----------------------------------------------------------------
+		-- Which sheet version LOAD inserts when the page offers several
+		local VERSION_LABELS = { "VER: ADV", "VER: MID", "VER: EASY" }
+		local VERSION_NAMES = { "Advanced (longest)", "Intermediate (middle)", "Easy (shortest)" }
+		local function pickVersion(cands)
+			local n = #cands
+			if n == 1 then return cands[1], 1, 1 end
+			local idx
+			if B.version == 1 then
+				idx = 1
+			elseif B.version == 3 then
+				idx = n
+			else
+				idx = math.ceil(n / 2)
+			end
+			return cands[idx], idx, n
+		end
+
+		loadSong = function(song)
+			if B.songLoading then
+				toast("Another song is still loading", "warn")
+				return
+			end
+			B.songLoading = true
+			startLoader("Loading " .. song.title)
+			Web.async(function()
+				local ok, err = pcall(function()
+					local cands, tierName, bpmSource, problem
+					if song.sheet then
+						cands, tierName, bpmSource = { song.sheet }, "list data", ""
+					else
+						cands, tierName, bpmSource, problem = Web.getSheets(song, report)
+					end
+					if not cands or #cands == 0 then
+						report("Error: Could not find notes on this page", RED)
+						toast("Could not find notes on this page (" .. tostring(problem or "unknown") .. ")", "error")
+						return
+					end
+
+					report("Analyzing BPM...", AMBER)
+					local sheet, idx, n = pickVersion(cands)
+					local spm, source = Web.suggestBpm(sheet, bpmSource)
+					if not spm then
+						toast("The sheet has no playable notes", "error")
+						return
+					end
+
+					-- what the page tells us also improves the card (BPM, levels)
+					local siteBpm = Web.extractBpm(bpmSource)
+					if siteBpm and not song.bpm then song.bpm = siteBpm end
+					local levels = Web.levelsFromPage(bpmSource)
+					if levels then
+						song.levels = song.levels or {}
+						for d in pairs(levels) do song.levels[d] = true end
+						song.difficulty = Web.hardestLevel(song.levels)
+					end
+					for _, c in ipairs(B.cards) do
+						if c.song == song then
+							paintBadge(c)
+							if song.bpm then c.bpmLabel.Text = ("%d BPM"):format(song.bpm) end
+						end
+					end
+
+					-- Clear the old sheet completely, then insert the new one
+					UI.sheetBox.Text = ""
+					UI.sheetBox.Text = sheet
+					UI.bpmBox.Text = tostring(spm)
+					S.title = song.title
+					recomputeDuration()
+					report(("Loaded %s | %s | version %d/%d | BPM %d (%s)"):format(
+						song.title, tierName, idx, n, spm, source), GREEN)
+					applyAutoSpeed(spm)
+					showMain()
+				end)
+				B.songLoading = false
+				stopLoader()
+				if not ok then
+					report("Error: " .. tostring(err), RED)
+					toast("Error: " .. tostring(err), "error")
+				end
+			end)
+		end
+
+		-- RANDOM: pick from the songs that match the current search / level, then LOAD it
+		local function randomSong()
+			if B.songLoading then
+				toast("Another song is still loading", "warn")
+				return
+			end
+			local function pick()
+				local pool = computeView()
+				if #pool == 0 then pool = B.songs end
+				if #pool == 0 then
+					toast("No songs to pick from", "error")
+					return
+				end
+				local song = pool[S.rng:NextInteger(1, #pool)]
+				if #pool > 1 and song == B.lastRandom then
+					song = pool[S.rng:NextInteger(1, #pool)] -- one more try to avoid a repeat
+				end
+				B.lastRandom = song
+				toast("RANDOM: " .. song.title, "info")
+				loadSong(song)
+			end
+			if #B.songs == 0 then
+				toast("Loading the song list first...", "info")
+				loadSongList(pick)
+			else
+				pick()
+			end
+		end
+
+		----------------------------------------------------------------
+		-- windows and wiring
+		----------------------------------------------------------------
+		showBrowser = function()
+			closeWindow(mainWin)
+			UI.floatBtn.Visible = false
+			openWindow(browserWin)
+			if #B.songs == 0 then loadSongList() end
+			if not Images.enabled and not B.coverNoticed then
+				B.coverNoticed = true
+				toast("Cover art needs writefile + getcustomasset: showing placeholders", "info")
+			end
+			task.delay(0.4, requestCovers)
+		end
+
+		showMain = function()
+			closeWindow(browserWin)
+			openWindow(mainWin)
+		end
+
+		track(UI.moreBtn.Activated:Connect(safe(showMore)))
+		track(UI.levelBtn.Activated:Connect(safe(function()
+			B.level = B.level % #LEVEL_MODES + 1
+			setButtonText(UI.levelBtn, "LEVEL: " .. LEVEL_MODES[B.level])
+			renderSongs(false)
+		end)))
+		track(UI.sortBtn.Activated:Connect(safe(function()
+			B.sort = B.sort % #SORT_MODES + 1
+			setButtonText(UI.sortBtn, "SORT: " .. SORT_MODES[B.sort])
+			renderSongs(false)
+		end)))
+		track(UI.randomBtn.Activated:Connect(safe(randomSong)))
+		track(UI.randomBtn2.Activated:Connect(safe(randomSong)))
+		track(UI.reloadBtn.Activated:Connect(safe(function()
+			B.songs = {}
+			renderSongs(false)
+			loadSongList()
+		end)))
+		track(UI.backBtn.Activated:Connect(safe(function() showMain() end)))
+		track(UI.verBtn.Activated:Connect(safe(function()
+			B.version = B.version % 3 + 1
+			setButtonText(UI.verBtn, VERSION_LABELS[B.version])
+			setBrowserStatus("Next LOAD uses: " .. VERSION_NAMES[B.version], WHITE)
+		end)))
+
+		-- Search box filters the list (small delay so typing stays smooth)
+		local searchToken = 0
+		track(UI.searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+			searchToken += 1
+			local mine = searchToken
+			task.delay(0.25, function()
+				if alive and mine == searchToken then pcall(renderSongs, false) end
+			end)
+		end))
+
+		-- Scrolling asks for the covers that just came into view
+		local coverToken = 0
+		track(UI.songList:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+			coverToken += 1
+			local mine = coverToken
+			task.delay(0.15, function()
+				if alive and mine == coverToken then requestCovers() end
+			end)
+		end))
+
+		makeDraggable(browserTop, browser)
+	end
+
+	----------------------------------------------------------------
+	-- PLAYBACK CONTROL (debounced, single playback at a time)
+	----------------------------------------------------------------
+	local playBusy, lastPlayAt = false, 0
+	local lastTickAt, lastTimerAt = 0, 0
+
+	local function resetPlayButtons()
+		setButtonText(UI.pauseBtn, "PAUSE [F2]")
+	end
+
+	local function stopPlayback()
+		if S.engine then S.engine:stop() end -- disconnects Heartbeat, lifts all keys
+		Viz.clear()
+		resetPlayButtons()
+	end
+
+	local function startPlayback()
+		-- Smart queue protection: ignore double clicks and key repeats
+		local now = os.clock()
+		if playBusy or now - lastPlayAt < 0.5 then return end
+		playBusy = true
+		lastPlayAt = now
+
+		local ok, err = pcall(function()
+			stopPlayback() -- never two playbacks at once
+			releaseAllFocus() -- a focused TextBox would swallow the simulated keys
+			UI.progressFill.Size = UDim2.new(0, 0, 1, 0)
+			UI.progressPct.Text = "0%"
+
+			local bpm = tonumber(UI.bpmBox.Text)
+			local jitter = tonumber(UI.jitterBox.Text)
+			if not bpm or bpm <= 0 or bpm > 3000 then
+				toast("Invalid BPM", "error")
+				return
+			end
+			if not jitter or jitter < 0 or jitter > 50 then
+				toast("Jitter must be 0-50 ms", "error")
+				return
+			end
+			if not Backend.available then
+				toast("VirtualInputManager not found (see console)", "error")
+				return
+			end
+
+			local events, _, ignored, compact = Parser.parse(UI.sheetBox.Text, bpm)
+			if #events == 0 then
+				toast("No playable notes found", "error")
+				return
+			end
+
+			if S.engine then S.engine:destroy() end -- drop the finished engine completely
+			local engine = Engine.new(Backend, { jitterMs = jitter, humanMode = S.human })
+			S.engine = engine
+			engine:setSpeed(S.speed)
+			engine:compile(events)
+			engine.onKey = Viz.set -- the live keyboard lights up
+			engine.onTick = function(p)
+				local t = os.clock()
+				if t - lastTickAt >= 0.1 then -- 10 UI updates per second
+					lastTickAt = t
+					UI.progressFill.Size = UDim2.new(p, 0, 1, 0)
+					UI.progressPct.Text = ("%d%%"):format(math.floor(p * 100 + 0.5))
+					if t - lastTimerAt >= 0.5 then
+						lastTimerAt = t
+						refreshTimer() -- the ETA ticks without a separate timer thread
+					end
+				end
+			end
+			engine.onFinished = function()
+				setStatus("Finished", WHITE)
+				resetPlayButtons()
+				Viz.clear()
+				UI.progressFill.Size = UDim2.new(1, 0, 1, 0)
+				UI.progressPct.Text = "100%"
+				refreshTimer()
+			end
+			engine:start()
+			refreshTimer()
+
+			-- remember what is being played, so LOAD LAST always has it
+			pcall(Store.push, S.title, bpm, UI.sheetBox.Text)
+
+			local msg = ("Playing... %d notes"):format(#events)
+			if S.human then
+				local st = engine.stats
+				msg ..= (" | HUMAN: %d rolls, %d breaths, %d stumbles"):format(st.graces, st.breaths, st.stumbles)
+			end
+			if compact then msg ..= " (compact sheet)" end
+			if ignored > 0 then
+				msg ..= (" (%d invalid chars skipped)"):format(ignored)
+			end
+			setStatus(msg, GREEN)
+		end)
+
+		playBusy = false
+		if not ok then toast("Error: " .. tostring(err), "error") end
+	end
+
+	local function togglePause()
+		local e = S.engine
+		if not e then return end
+		if e.state == "playing" then
+			e:pause() -- disconnects Heartbeat and lifts held keys
+			Viz.clear()
+			setButtonText(UI.pauseBtn, "RESUME [F2]")
+			setStatus("Paused", AMBER)
+		elseif e.state == "paused" then
+			e:resume() -- reconnects Heartbeat, queued notes are replayed
+			setButtonText(UI.pauseBtn, "PAUSE [F2]")
+			setStatus("Playing...", GREEN)
+		end
+		refreshTimer()
+	end
+
+	local function stopAndReset()
+		stopPlayback()
+		UI.progressFill.Size = UDim2.new(0, 0, 1, 0)
+		UI.progressPct.Text = "0%"
+		setStatus("Stopped", RED)
+		refreshTimer()
+	end
+
+	track(UI.playBtn.Activated:Connect(safe(startPlayback)))
+	track(UI.pauseBtn.Activated:Connect(safe(togglePause)))
+	track(UI.stopBtn.Activated:Connect(safe(stopAndReset)))
+
+	-- Hotkeys: F1 play, F2 pause / resume, F3 stop
+	track(UserInputService.InputBegan:Connect(function(input)
+		if not alive then return end
+		local kc = input.KeyCode
+		if kc == Enum.KeyCode.F1 then
+			safe(startPlayback)()
+		elseif kc == Enum.KeyCode.F2 then
+			safe(togglePause)()
+		elseif kc == Enum.KeyCode.F3 then
+			safe(stopAndReset)()
+		end
+	end))
+
+	-- AUTO: analyze whatever is in the sheet box and fill the BPM box
+	track(UI.autoBtn.Activated:Connect(safe(function()
+		local spm, source = Web.suggestBpm(UI.sheetBox.Text, "")
+		if not spm then
+			toast("Auto BPM: no notes in the sheet box", "error")
+			return
+		end
+		UI.bpmBox.Text = tostring(spm)
+		recomputeDuration()
+		setStatus(("Auto BPM %d steps/min (%s)"):format(spm, source), GREEN)
+		applyAutoSpeed(spm)
+	end)))
+
+	track(UI.webBtn.Activated:Connect(safe(function() showBrowser() end)))
+
+	-- Minimize to the floating PIANO key and restore
+	track(UI.minBtn.Activated:Connect(safe(function()
+		closeWindow(mainWin)
+		closeWindow(browserWin)
+		UI.floatBtn.Size = UDim2.new(0, 0, 0, 0)
+		UI.floatBtn.Visible = true
+		tweenTo(UI.floatBtn, TWEEN_MED, { Size = UDim2.new(0, 72, 0, 40) })
+	end)))
+	makeDraggable(UI.floatBtn, UI.floatBtn, function()
+		UI.floatBtn.Visible = false
+		openWindow(mainWin)
+	end)
+
+	makeDraggable(topBar, mainFrame)
+
+	----------------------------------------------------------------
+	-- CLOSE: release everything. Heartbeat (engine), tweens (ambient and
+	-- active), UI events (main and song cards), loops (they all test
+	-- `alive`), cover downloads and the GUI itself.
+	----------------------------------------------------------------
+	local function shutdown()
+		if not alive then return end
+		alive = false
+		pcall(function()
+			if S.engine then S.engine:destroy() end -- Heartbeat off, keys lifted
+		end)
+		pcall(Backend.reset)
+		for _, tw in ipairs(ambientTweens) do pcall(function() tw:Cancel() end) end
+		for _, tw in pairs(activeTweens) do pcall(function() tw:Cancel() end) end
+		for _, c in ipairs(conns) do
+			pcall(function() c:Disconnect() end)
+		end
+		table.clear(conns)
+		clearRowConns()
+		Images.shutdown()
+		pcall(Store.flush)
+		if env.PianoBotShutdown == shutdown then env.PianoBotShutdown = nil end
+		pcall(function() gui:Destroy() end)
+	end
+	env.PianoBotShutdown = shutdown -- lets a second run close this copy first
+	track(UI.closeBtn.Activated:Connect(safe(shutdown)))
+
+	-- First paint
+	setSpeed(1, false, true)
+	recomputeDuration()
+
+	-- Entrance animation
+	mainFrame.GroupTransparency = 1
+	mainWin.scale.Scale = 0.94
+	openWindow(mainWin)
+
+	if not Backend.available then
+		setStatus("VirtualInputManager not found: input is disabled", RED)
+		toast("VirtualInputManager not found: input is disabled", "warn")
+	end
+	if not Store.persistent then
+		print("[PianoBot] No file access: history lives in memory for this session only")
+	end
+	print("[PianoBot] v6 loaded. VirtualInputManager available: " .. tostring(Backend.available))
+end
+
+-- Top-level guard: any startup failure becomes a console warning
+local ok, err = pcall(main)
+if not ok then
+	warn("[PianoBot] Fatal error: " .. tostring(err))
+end
